@@ -42,6 +42,70 @@ branches deleted, their code in the tags of their last builds.
   pasted) and its password, and the store goes on where the old one was: no
   setup, pairing or sign-in (`switch.py`, below).
 
+## Rules
+
+- This file is the instructions of both agents the owner works with,
+  Claude Code and Codex, one or the other (owner, 2026-12-13: "hangisini
+  istersem sorunsuz herhangi birini kullanarak"): no CLAUDE.md (Claude Code
+  reads AGENTS.md only where a project has none), and what an agent must
+  know of the project is written here, not in its own memory alone. Codex
+  reads only its first 32 KiB unless `project_doc_max_bytes` in
+  `~/.codex/config.toml` says more (the owner's: 196608): so Rules and
+  Layout come first, and a file grown past that limit is cut there. One
+  agent on a branch at a time: pull before, push after.
+- Every test passes on Linux, with a-Shell's `cryptography` 3.4.8 too:
+  `for t in tests/test_*.py; do python3 -I "$t"; done` (Debian or Ubuntu:
+  `python3-cryptography python3-pil`, and `libjavascriptcoregtk-4.1-0` for
+  the imported JIT scripts, whose tests skip without it; release.yml runs
+  them with 3.4.8 too when a push to main changes the code or the tests).
+  They open sockets on 127.0.0.1: in Codex's sandbox, with its network off,
+  they may have to run outside it. With `ORACLE=<binary>` SRP, SipHash and
+  OPACK are checked against the Rust build's code: copy them, then build
+  `tests/peers/oracle`:
+  `mkdir -p tests/peers/oracle/main-src && for f in srp.rs siphash.rs pairing/opack.rs; do git show v1.2.4:src/$f > tests/peers/oracle/main-src/$(basename $f); done && (cd tests/peers/oracle && cargo build --release)`.
+  `SMOLPEER=<binary>` (`tests/peers/smolpeer`, `cargo build --release`) runs
+  the TCP stack against smoltcp; `BARISTORE_RUST=<rootshell's baristore, native>`
+  compares signatures page for page. `SWITCH_FILE=<a file 1.2.4 or 1.1.3
+  made> SWITCH_PASSWORD=<its password>` opens and checks a real switch file
+  (test_switch.py): make one with their store natively (`cargo build`,
+  `HOME=<a home> target/debug/baristore`, then the page's Switch to a-Shell or
+  `/api/action` `switch_export`). Check the page (every page, the Picture
+  in Picture faces, Reconnecting…) in Chromium after changing it, and its
+  motion in WebKit too, which Chromium does not show (1.3.6: shadows
+  painted at every frame): `apt-get install webkit2gtk-driver xvfb`, then
+  WebKitWebDriver drives `/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/MiniBrowser`
+  (`--automation`) under `xvfb-run`; count requestAnimationFrame frames in
+  the 0.9 s after a tab's tap.
+- No dead code, no extra files. Only what a-Shell needs lives on main.
+- Never commit secrets, pairing records, keys, profiles or IPAs.
+- Bump `VERSION` in `baristore/__init__.py` on every functional change: the
+  installed stores update to what main's `__init__.py` says.
+- Say "untested on device" until the owner confirms.
+
+## Layout
+
+`baristore/` the package (version in `__init__.py`): `command.py` (the
+`baristore` command, copied to `~/Documents/bin`), `launcher.py` (runs it again
+into a new build), `main.py` (the commands, the window), `app.py` (the store's
+state and tasks), `web.py` (the page's server, shares), `page.html` (the page,
+its Picture in Picture), `ashell.py` (a-Shell's commands), `held.py` (iOS
+stopping a-Shell), `awake.py` (silent audio while JIT is served), `update.py`,
+`store.py`, `install.py`, `icons.py`, `lcapps.py` (LiveContainer's apps), `doctor.py`, `texts.py` (command answers
+in the page's language), `state.py`, `log.py`, `http.py`, `der.py`,
+`crypto.py`, `srp.py`; `apple/` (anisette, GrandSlam, developer portal);
+`sign/` (code signature, bundles, zip, PKCS#12); `device/` (RemotePairing,
+TLS-PSK, TCP, RemoteXPC, session, services, JIT, imported JIT scripts); `pairing/` (the pairable
+host, its ways, the Pair flow); `switch.py` (a switch file from Open Minis or
+rootshell); `png.py` (PNGs without Pillow, for a-Shell mini); `lang/` (the
+page's languages); `certs/`, `logo.svg`, `logo.png`, `icon.png`. `tests/` (Linux),
+`tests/peers/` (the Rust peers). `docs/`: the website (`index.html`, `logo.png`,
+`icon.png`, `screens/`, `readme/` (README's pictures),
+`lang/` its languages, `install.sh` the install line's script,
+`loopback.yaml` Clash Mi's loopback profile) and the guides.
+`.github/workflows/release.yml`: tests, then the release;
+`.github/workflows/altsource.yml`: BariStore's source, every hour (the same
+file on the `altsource` branch); `.github/FUNDING.yml` GitHub's Sponsor button.
+
 ## Decisions (owner)
 
 - **Open Minis 1.1.2 is the base for the platform side** (owner, 2026-12-01:
@@ -239,15 +303,18 @@ branches deleted, their code in the tags of their last builds.
   main's history (`94f8072`, `ashell/pairlab/`); the pairing tool that
   followed it (`ashell/pair.py`) up to `4e12d4e`. Its pairing record
   (`~/Documents/BariStore/data/pairing.plist`) is taken over at the first start.
-- Commits are the owner's (barismd) with Claude as co-author. Code, comments,
-  commits in English; the owner talks Turkish. **No chat links in commits**
-  (owner, 2026-12-01: "commite sohbet geçmişinin linki koyulmasın ... bi daha
-  da koyulmasın"): a commit message ends with `Co-Authored-By` only, never a
-  `Claude-Session:` line. The links were taken out of every earlier commit of
-  main, rootshell and minis then (messages only: trees, authors and dates
-  the same; new SHAs). The release tags v1.0.1–v1.2.3 stayed on the old
-  commits: the session that did it could not push tags; moving them onto
-  the new commits is the owner's (one force push of the tags).
+- Commits are the owner's (barismd, the author earlier commits have) with
+  the agent that did the work as co-author (its `Co-Authored-By` line, where
+  it has one). Code, comments, commits in English; the owner talks Turkish.
+  **No chat links in commits** (owner, 2026-12-01: "commite sohbet
+  geçmişinin linki koyulmasın ... bi daha da koyulmasın"): a commit message
+  ends with that `Co-Authored-By` line, if any, never a `Claude-Session:`
+  line or any other link to a chat or session. The links were taken out of
+  every earlier commit of main, rootshell and minis then (messages only:
+  trees, authors and dates the same; new SHAs). The release tags
+  v1.0.1–v1.2.3 stayed on the old commits: the session that did it could
+  not push tags; moving them onto the new commits is the owner's (one force
+  push of the tags).
 - The `test` branch is main plus one commit of its own (owner, 2026-12-02):
   `BRANCH = "test"` and its install line,
   `curl -fsSL https://raw.githubusercontent.com/barismd/BariStore/test/docs/install.sh | sh`,
@@ -903,56 +970,6 @@ successful try; pairing without it is untested.
   transform on the root made the page black itself), then scrolls one
   pixel and back, at once and 0.7 s later (`nudge`: on alpha.4 the black,
   rare, went when the owner scrolled). Untested on device.
-
-## Layout
-
-`baristore/` the package (version in `__init__.py`): `command.py` (the
-`baristore` command, copied to `~/Documents/bin`), `launcher.py` (runs it again
-into a new build), `main.py` (the commands, the window), `app.py` (the store's
-state and tasks), `web.py` (the page's server, shares), `page.html` (the page,
-its Picture in Picture), `ashell.py` (a-Shell's commands), `held.py` (iOS
-stopping a-Shell), `awake.py` (silent audio while JIT is served), `update.py`,
-`store.py`, `install.py`, `icons.py`, `lcapps.py` (LiveContainer's apps), `doctor.py`, `texts.py` (command answers
-in the page's language), `state.py`, `log.py`, `http.py`, `der.py`,
-`crypto.py`, `srp.py`; `apple/` (anisette, GrandSlam, developer portal);
-`sign/` (code signature, bundles, zip, PKCS#12); `device/` (RemotePairing,
-TLS-PSK, TCP, RemoteXPC, session, services, JIT, imported JIT scripts); `pairing/` (the pairable
-host, its ways, the Pair flow); `switch.py` (a switch file from Open Minis or
-rootshell); `png.py` (PNGs without Pillow, for a-Shell mini); `lang/` (the
-page's languages); `certs/`, `logo.svg`, `logo.png`, `icon.png`. `tests/` (Linux),
-`tests/peers/` (the Rust peers). `docs/`: the website (`index.html`, `logo.png`,
-`icon.png`, `screens/`, `readme/` (README's pictures),
-`lang/` its languages, `install.sh` the install line's script,
-`loopback.yaml` Clash Mi's loopback profile) and the guides.
-`.github/workflows/release.yml`: tests, then the release;
-`.github/workflows/altsource.yml`: BariStore's source, every hour (the same
-file on the `altsource` branch); `.github/FUNDING.yml` GitHub's Sponsor button.
-
-## Rules
-
-- Every test passes on Linux, with a-Shell's `cryptography` 3.4.8 too:
-  `for t in tests/test_*.py; do python3 -I "$t"; done`. With `ORACLE=<binary>`
-  SRP, SipHash and OPACK are checked against the Rust build's code: copy them, then
-  build `tests/peers/oracle`:
-  `mkdir -p tests/peers/oracle/main-src && for f in srp.rs siphash.rs pairing/opack.rs; do git show v1.2.4:src/$f > tests/peers/oracle/main-src/$(basename $f); done && (cd tests/peers/oracle && cargo build --release)`.
-  `SMOLPEER=<binary>` (`tests/peers/smolpeer`, `cargo build --release`) runs
-  the TCP stack against smoltcp; `BARISTORE_RUST=<rootshell's baristore, native>`
-  compares signatures page for page. `SWITCH_FILE=<a file 1.2.4 or 1.1.3
-  made> SWITCH_PASSWORD=<its password>` opens and checks a real switch file
-  (test_switch.py): make one with their store natively (`cargo build`,
-  `HOME=<a home> target/debug/baristore`, then the page's Switch to a-Shell or
-  `/api/action` `switch_export`). Check the page (every page, the Picture
-  in Picture faces, Reconnecting…) in Chromium after changing it, and its
-  motion in WebKit too, which Chromium does not show (1.3.6: shadows
-  painted at every frame): `apt-get install webkit2gtk-driver xvfb`, then
-  WebKitWebDriver drives `/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/MiniBrowser`
-  (`--automation`) under `xvfb-run`; count requestAnimationFrame frames in
-  the 0.9 s after a tab's tap.
-- No dead code, no extra files. Only what a-Shell needs lives on main.
-- Never commit secrets, pairing records, keys, profiles or IPAs.
-- Bump `VERSION` in `baristore/__init__.py` on every functional change: the
-  installed stores update to what main's `__init__.py` says.
-- Say "untested on device" until the owner confirms.
 
 ## On device
 
