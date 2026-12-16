@@ -46,9 +46,10 @@ branches deleted, their code in the tags of their last builds.
 
 - This file is the instructions of both agents the owner works with,
   Claude Code and Codex, one or the other (owner, 2026-12-13: "hangisini
-  istersem sorunsuz herhangi birini kullanarak"): no CLAUDE.md (Claude Code
-  reads AGENTS.md only where a project has none), and what an agent must
-  know of the project is written here, not in its own memory alone. Codex
+  istersem sorunsuz herhangi birini kullanarak"): CLAUDE.md only imports
+  this file (`@AGENTS.md`) and adds Claude Code's delegation to its agents
+  in `.claude/agents/` (owner, 2026-12-16), and what an agent must know of
+  the project is written here, not in its own memory alone. Codex
   reads only its first 32 KiB unless `project_doc_max_bytes` in
   `~/.codex/config.toml` says more (the owner's: 196608): so Rules and
   Layout come first, and a file grown past that limit is cut there. One
