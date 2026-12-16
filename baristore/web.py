@@ -5,10 +5,11 @@ a-Shell's own web view shows it (main.py). A file handed to another app
 (Install to LiveContainer) has an address of its own, see `Share`.
 
 iOS takes a suspended app's sockets: a listener that stops answering is
-made again on the same port (`Web.watch`, as Open Minis's server did), and
-the page, which keeps polling, goes on by itself; a page that went blank
-meanwhile is opened again."""
+made again on the same port (`Web.watch`, as Open Minis's server did), at
+once as a-Shell comes back, and the page, which keeps polling, goes on by
+itself; a page that went blank meanwhile is loaded again (M9, M16)."""
 
+import hashlib
 import json
 import os
 import pkgutil
@@ -19,7 +20,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import BRANCH, REPOSITORY, ashell, icons, install, state, store, switch
+from . import BRANCH, REPOSITORY, ashell, bridge as bridge_mod, icons, install, links, state, store, switch
 from .device import session as session_mod
 from .log import line as log
 from .sign import bundle
@@ -29,6 +30,11 @@ BODY_WAIT = 60      # an upload that sends nothing for this long has stopped
 PIECE = 4 << 20
 # The photos a report may carry (the page's limit too).
 PHOTOS = 4
+# The page's files (baristore/page/index.html loads them) and what each is.
+PAGE_FILES = {name: kind for kind, names in (
+    ("text/css; charset=utf-8", ("base.css", "screens.css")),
+    ("text/javascript; charset=utf-8", ("core.js", "nav.js", "dialogs.js", "setup.js", "store.js", "sources.js",
+                                        "mine.js", "options.js", "links.js", "boot.js"))) for name in names}
 # BariStore's loopback profile for Clash Mi (docs/loopback.yaml), from the branch this build updates from.
 LOOPBACK_PROFILE = "https://raw.githubusercontent.com/%s/%s/docs/loopback.yaml" % (REPOSITORY, BRANCH)
 
@@ -146,12 +152,19 @@ class Handler(BaseHTTPRequestHandler):
         route, query = r
         app = self.server.web.app
         if route == "/":
-            return self._send(200, pkgutil.get_data(__package__, "page.html"), "text/html; charset=utf-8")
+            # The page loads: its web view is found now (the bridge), so its first state says how it swipes.
+            web = self.server.web
+            web.bridge.start(web.url())
+            return self._send(200, pkgutil.get_data(__package__, "page/index.html"), "text/html; charset=utf-8")
+        if route.startswith("/page/") and route[6:] in PAGE_FILES:
+            # The page's own files (baristore/page): plain files, no build step.
+            name = route[6:]
+            return self._send(200, pkgutil.get_data(__package__, "page/" + name), PAGE_FILES[name])
         if route in ("/logo.png", "/icon.png"):
             # icon.png: the logo without its corners, for a Shortcut on the Home Screen (iOS rounds it).
             return self._send(200, pkgutil.get_data(__package__, route[1:]), "image/png", "private, max-age=604800")
         if re.fullmatch(r"/lang/[a-z]{2}(-Hant)?\.json", route):
-            # The page's texts in a language (page.html, useLanguage); the page asks again after an update.
+            # The page's texts in a language (core.js, useLanguage); the page asks again after an update.
             try:
                 return self._send(200, pkgutil.get_data(__package__, route[1:]), "application/json; charset=utf-8")
             except OSError:
@@ -173,9 +186,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"boot": boot_id(), "busy": app.busy(), "front": self.server.web.front(),
                                "pid": os.getpid()})
         if route == "/api/state":
-            if query != "hidden":
+            # `hidden`: the page is not shown (front); `rev`: what it has, answered with no more while nothing
+            # changed (M5: the page asks every 0.9 s).
+            q = urllib.parse.parse_qs(query, keep_blank_values=True)
+            if "hidden" not in q:
                 self.server.web.shown_at = time.time()
-            return self._json(dict(app.snapshot(), loopback_profile=LOOPBACK_PROFILE))
+            text = json.dumps(dict(app.snapshot(), loopback_profile=LOOPBACK_PROFILE,
+                                   bridge=self.server.web.bridge.state()))
+            rev = hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+            if (q.get("rev") or [""])[0] == rev:
+                return self._send(200, '{"rev": "%s"}' % rev, "application/json")
+            return self._send(200, '%s, "rev": "%s"}' % (text[:-1], rev), "application/json")
         if route == "/api/catalog":
             return self._json(app.catalog())
         self._send(404)
@@ -212,10 +233,14 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/hidden":
             # The page went hidden (a beacon): another app came in front (ashell.open_url);
             # "left": it was left, for a-Shell's terminal or a reload (Web.watch).
+            # "quit": the exit screen went hidden (a-Shell's own swipe at its edge, or a-Shell went away).
             self._body(1 << 10)
             app.hidden_at = time.time()
-            if query == "left":
+            if query in ("left", "quit"):
                 self.server.web.left_at = app.hidden_at
+            if query == "quit":
+                threading.Thread(target=self.server.web.quit_if_left, args=(app.hidden_at,), daemon=True,
+                                 name="left").start()
             return self._send(204)
         if route == "/api/switch":
             # Setup's "Switching from another version?": the switch file's
@@ -312,11 +337,15 @@ class Handler(BaseHTTPRequestHandler):
 class Web:
     """The page's server at 127.0.0.1:`port`, under `key`."""
 
-    every, late = 3, 8      # watch: seconds between checks; a check this late means a-Shell was stopped
+    tick, gap = 0.25, 2.0   # watch: seconds between looks; a look this late means iOS stopped a-Shell meanwhile
+    every = 3               # watch: seconds between asks of its own address
+    wait_page = 1.5         # after a stop, the page that was there asks within this, or it is loaded again
     shown = 3               # front: the page asks for the state every 0.9 s while it is shown
 
-    def __init__(self, app, port, key, on_quit):
+    def __init__(self, app, port, key, on_quit, bridge=None):
         self.app, self.port, self.key, self.quit = app, port, key, on_quit
+        self.quitting = False
+        self.bridge = bridge or bridge_mod.Bridge()
         self.server = None
         self.stopped = threading.Event()
         self.guard = threading.Lock()       # the listener is made again (watch) or closed (stop), never both
@@ -352,43 +381,105 @@ class Web:
         front, or runs in the command's process)."""
         return time.time() - self.shown_at < self.shown and self.shown_at > self.app.hidden_at
 
-    def answers(self):
+    def answers(self, timeout=3):
         try:
-            with socket.create_connection(("127.0.0.1", self.port), timeout=3) as s:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
                 s.sendall(("GET /%s/api/ping HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n" % (self.key, self.port)).encode())
                 return s.recv(16).startswith(b"HTTP/1.0 200")
         except OSError:
             return False
 
     def watch(self):
-        """Asks its own address every 3 s; two misses in a row make the
-        listener again (iOS takes a suspended app's sockets), and one after
-        a-Shell was stopped. Coming back in front, a-Shell reloads the page
-        at once, before the listener is made again: a page iOS ended
-        meanwhile stayed blank (owner, 1.3.5: a white page until a-Shell was
-        left and opened again). So a page that was there when a-Shell was
-        stopped, and asks nothing until the next check, is opened again."""
-        misses, last, back = 0, time.time(), 0.0
-        while not self.stopped.wait(self.every):
-            stopped = time.time() - last > self.late       # late by far: a-Shell was stopped
-            if back and not stopped and self.asked_at < back:
-                log("web: the page asked for nothing since a-Shell came back: opening it again")
-                ashell.show_page(self.url())
-            back = 0.0
-            if stopped:
-                misses = 1          # a miss now is the stop's: made again at once
-                if self.asked_at > self.left_at:
-                    back = time.time()
-            answered = self.answers()
-            last = time.time()      # after the check: one that hung is not a gap
-            if answered:
-                misses = 0
-                continue
-            misses += 1
-            log("web: the page's address did not answer (%d)" % misses)
-            if misses >= 2:
-                self.make_again()
-                misses = 0
+        """Looks four times a second whether a-Shell was stopped meanwhile
+        (a look late by far), and asks its own address every 3 s. Back from
+        a stop, a listener iOS took is made again at once (M9: before, up to
+        6 s of a page that could not load), and a page that was there and
+        asks nothing within 1.5 s is loaded again: a-Shell loads it as it
+        comes back in front, often before the listener is there again, and
+        a page that could not load, or whose web process iOS ended, stays
+        blank (M16; the owner's white page of 1.3.5). Two misses in a row
+        make the listener again too."""
+        misses, last, asked, back, there = 0, time.time(), time.time(), 0.0, False
+        while not self.stopped.wait(self.tick):
+            now = time.time()
+            if now - last > self.gap:
+                log("web: a-Shell was stopped for %d s" % (now - last))
+                back, there = now, self.asked_at > self.left_at
+                if not self.answers(timeout=0.5):
+                    self.make_again()
+                misses, asked = 0, time.time()
+            elif now - asked >= self.every:
+                if self.answers():
+                    misses = 0
+                else:
+                    misses += 1
+                    log("web: the page's address did not answer (%d)" % misses)
+                    if misses >= 2:
+                        self.make_again()
+                        misses = 0
+                asked = time.time()
+            if back and time.time() - back >= self.wait_page:
+                if there and self.asked_at < back:
+                    self.page_again()
+                back = 0.0
+            last = time.time()      # after the checks: one that hung is not a stop
+
+    def take_link(self, link, window):
+        """A link's command found this store running: "there" when the page
+        shows it (another window: an iPad's, in front, the link's own window
+        closed, S29), "here" when the command's window is to show the page
+        with it (no other window shows it)."""
+        others = [w for w in self.bridge.windows() if w != window] if window else []
+        if window and not others and not self.bridge.window_shows(window):
+            self.app.open_link(link, window)
+            return "here"
+        self.app.open_link(link)
+        if others:
+            # Once the command has its answer and ended: a window is not closed under a running command.
+            threading.Timer(0.6, self.bridge.to_window, args=(others[0], window)).start()
+        return "there"
+
+    def page_again(self):
+        """The page loaded again where it was: by the bridge in its own web
+        view (no history entry), else by a-Shell's internalbrowser, as 1.4.4
+        did. With the bridge, only when a-Shell shows it (not its terminal)."""
+        if self.bridge.on:
+            if self.bridge.shown():
+                log("web: the page asked for nothing since a-Shell came back: loading it again")
+                self.bridge.reload()
+            return
+        log("web: the page asked for nothing since a-Shell came back: opening it again")
+        ashell.show_page(self.url())
+
+    left_looks, left_look = 4, 0.5      # quit_if_left: looks at the page, seconds apart
+
+    def quit_if_left(self, at):
+        """The exit screen went hidden at `at`: BariStore quits if a-Shell's
+        terminal took its place (a-Shell's swipe at the edge of the page's
+        first entry, owner after alpha.1), not if the page loaded again (a
+        reload asks for the state while it is shown) or a-Shell went away
+        (its window keeps the web view). The hidden page goes on polling
+        (`&hidden`), so only a request made while it is shown counts, and
+        the bridge: SwiftUI takes a moment to swap the views, so it looks
+        for about 2 s and quits once the web view is out of its window twice
+        running. Without the bridge BariStore runs on (it cannot tell)."""
+        if not self.bridge.on:
+            return
+        away = 0
+        for look in range(self.left_looks):
+            time.sleep(self.left_look)
+            if self.shown_at > at:
+                log("page: the exit screen asked while shown: BariStore stays")
+                return
+            there = self.bridge.shown()
+            if there is None:
+                log("page: the exit screen left, and the bridge cannot tell where: BariStore stays")
+                return
+            away = 0 if there else away + 1
+            if away >= 2:
+                log("page: the terminal came in front of the exit screen: BariStore quits")
+                return quit_soon(self, self.app)
+        log("page: the exit screen is still in a window (a-Shell went away?): BariStore stays")
 
     def make_again(self):
         with self.guard:
@@ -407,6 +498,26 @@ class Web:
                 except OSError:
                     if self.stopped.wait(0.5):
                         return
+
+
+def quit_soon(web, app):
+    """The exit screen (S2-S4): once the page has its answer, a task that
+    runs is cancelled, a-Shell's bar comes back and its terminal comes in
+    front (the bridge)."""
+    if web.quitting:
+        return
+    web.quitting = True
+
+    def bye():
+        try:
+            time.sleep(0.3)
+            app.cancel_task(wait=5)
+            web.bridge.stop(to_terminal=True)
+        except Exception as e:
+            log("page: leaving for the terminal failed (%r)" % e)
+        finally:
+            web.quit()      # whatever went wrong, the command must end
+    threading.Thread(target=bye, daemon=True, name="quit").start()
 
 
 def _s(r, k):
@@ -429,9 +540,18 @@ def _reuse(app, r):
 
 def _options(r):
     return install.Options(r.get("remove_extensions") is True, r.get("increased_memory") is True, _s(r, "icon"),
-                           main_profile=r.get("main_profile") is True)
+                           main_profile=r.get("main_profile") is True, keep_id=r.get("keep_id") is True)
 
 
+# The actions the log has no use for: those that read, poll or follow the page, and those that start a task, whose
+# "task: start" line says it.
+QUIET = frozenset((
+    "answer", "check", "cache_size", "log", "checks", "front", "history", "bridge_bar", "window_shows", "app_ids",
+    "ipa_info", "check_self_update", "check_updates", "lc_apps", "certificates", "kept_certificates", "switch_files",
+    "catalog_refresh", "copy", "dismiss", "wait_check", "link_done", "open_link", "open_shortcuts", "clashmi_profile",
+    "pair", "login", "sources_import", "install", "install_local", "ipa_fetch", "lc_install", "lc_install_local",
+    "sign_again", "refresh", "refresh_all", "delete", "jit", "update_app", "update_all", "update", "place_pairing",
+    "revoke_certificate", "export_certificate", "import_certificate", "lc_certificate"))
 BUSY = "BariStore is busy with another task: try again once it ends."
 
 
@@ -455,7 +575,7 @@ def action(app, r, web):
     from .app import TaskError
     name = _s(r, "action")
     ok = lambda message="": {"ok": True, "message": message}
-    if name != "answer":
+    if name not in QUIET:
         log("page: %s" % name)
 
     def started(title, job, retry=True, renew=True):
@@ -489,6 +609,17 @@ def action(app, r, web):
                 return ok(app.use_enterprise(_s(r, "p12"), _s(r, "password"), _s(r, "profile")))
             except TaskError as e:
                 return {"ok": False, "message": str(e)}
+        if name == "certificate_file":
+            try:
+                app.certificate_file(_s(r, "kind"), _s(r, "data"))
+                return ok("checked")
+            except TaskError as e:
+                return {"ok": False, "message": str(e)}
+        if name == "extension_profile":
+            try:
+                return ok(app.extension_profile(_s(r, "serial"), _s(r, "profile"), _s(r, "remove")))
+            except TaskError as e:
+                return {"ok": False, "message": str(e)}
         if name == "enterprise_stop":
             app.stop_enterprise(_s(r, "serial"))
             return ok("stopped")
@@ -500,27 +631,55 @@ def action(app, r, web):
             app.answer(_int(r, "id"), value if isinstance(value, str) else None)
             return ok()
         if name == "cancel":
-            app.cancelled.set()
+            app.cancel_task()
             return ok("cancelling")
+        if name == "wait_check":
+            app.wait_check()
+            return ok()
         if name == "dismiss":
             app.dismiss_task()
             return ok()
         if name == "catalog_refresh":
             app.refresh_catalog()
             return ok()
+        if name == "link":
+            # `baristore open …` found this store running (links.py, main.open_link).
+            return ok(web.take_link(links.again(r.get("link")), _s(r, "window")))
+        if name == "link_add":
+            return app.link_add(_int(r, "id"), _s(r, "app"))
+        if name == "link_done":
+            app.link_done(_int(r, "id"))
+            return ok()
         if name == "source_add":
-            app.add_source(_s(r, "url"))
-            return ok("added")
+            # Read first: one that does not answer, or is no AltSource, is not added (M2, E9).
+            return ok(app.add_source(_s(r, "url")))
         if name == "source_remove":
             app.remove_source(_s(r, "url"))
             return ok("removed")
+        if name == "source_off":
+            app.source_off(_s(r, "url"), r.get("off") is True)
+            return ok()
+        if name == "sources_order":
+            urls = r.get("urls")
+            app.order_sources([u for u in urls if isinstance(u, str)] if isinstance(urls, list) else [])
+            return ok()
+        if name == "sources_import":
+            urls = r.get("urls")
+            urls = [u for u in urls if isinstance(u, str)] if isinstance(urls, list) else []
+            return started("Adding sources", lambda a: a.import_sources(urls), retry=False, renew=False)
         if name == "install":
             key, index, reuse, opts, signer = _s(r, "key"), _int(r, "version"), _reuse(app, r), _options(r), \
                 _s(r, "signer")
             return started("Installing %s" % _s(r, "name"), lambda a: a.install_version(key, index, opts, reuse, signer))
         if name == "install_local":
-            path, reuse, opts, signer = _s(r, "path"), _reuse(app, r), _options(r), _s(r, "signer")
-            return started("Installing %s" % _s(r, "name"), lambda a: a.install_local(path, opts, reuse, signer))
+            path, reuse, opts, signer, url = _s(r, "path"), _reuse(app, r), _options(r), _s(r, "signer"), _s(r, "url")
+            return started("Installing %s" % _s(r, "name"), lambda a: a.install_local(path, opts, reuse, signer, url))
+        if name == "ipa_fetch":
+            try:
+                url = links.url(_s(r, "url"))
+            except links.LinkError as e:
+                return {"ok": False, "message": str(e)}
+            return started("Downloading the IPA", lambda a: a.fetch_ipa(url), renew=False)
         if name == "lc_install":
             key, index = _s(r, "key"), _int(r, "version")
             return started("%s to LiveContainer" % _s(r, "name"), lambda a: a.lc_install(key, index))
@@ -670,8 +829,26 @@ def action(app, r, web):
             if not re.fullmatch(r"https?://[^\s]+", url):
                 raise ValueError("not a web address")
             return ok("opened" if app.open_app(url) else "")
+        if name == "front":
+            # The page came in front (it loaded, or a-Shell came back): a window that shows it now.
+            web.bridge.start(web.url())
+            app.refresh_old_catalog()
+            return ok()
+        if name == "window_shows":
+            # A `baristore` run in another window: does that window show the page already (M8)?
+            return ok("yes" if web.bridge.window_shows(_s(r, "window"), web.url()) else "")
+        if name == "bridge_bar":
+            # The page's size changed: SwiftUI may have shown the navigator bar again.
+            return ok("hidden" if web.bridge.hide_bar() else "")
+        if name == "history":
+            # The page came anew: a-Shell's history entries before it go (its swipe at the edge of the first, the
+            # exit screen's, then goes to the terminal).
+            web.bridge.start(web.url())
+            # Whether the bridge holds the page tells the page whether the edges are its own, before its first state.
+            cleared = web.bridge.clear_history()
+            return {"ok": True, "message": "cleared" if cleared else "", "bridge": web.bridge.state()}
         if name == "quit":
-            threading.Thread(target=lambda: (time.sleep(0.3), web.quit()), daemon=True).start()
+            quit_soon(web, app)
             return ok("bye")
         return {"ok": False, "message": "unknown action %s" % name}
     except Exception as e:

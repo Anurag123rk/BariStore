@@ -675,8 +675,8 @@ class Finding(unittest.TestCase):
 
     def test_knock_wants_the_device_answer(self):
         device, echo = handshake_server(DEVICE_REPLY), handshake_server(None)
-        self.addCleanup(device.close)
-        self.addCleanup(echo.close)
+        self.addCleanup(helpers.stop, device)
+        self.addCleanup(helpers.stop, echo)
         self.assertEqual(session.knock("127.0.0.1", device.getsockname()[1], 3), session.ANSWERED)
         self.assertEqual(session.knock("127.0.0.1", echo.getsockname()[1], 3), session.CLOSED)
         closed = socket.create_server(("127.0.0.1", 0))
@@ -688,8 +688,8 @@ class Finding(unittest.TestCase):
 
     def test_sweep_finds_the_service_among_closed_ports(self):
         device, echo = handshake_server(DEVICE_REPLY), handshake_server(None)
-        self.addCleanup(device.close)
-        self.addCleanup(echo.close)
+        self.addCleanup(helpers.stop, device)
+        self.addCleanup(helpers.stop, echo)
         closed = []
         for _ in range(40):
             c = socket.create_server(("127.0.0.1", 0))
@@ -741,10 +741,40 @@ class Finding(unittest.TestCase):
         cellular[0] = False
         self.assertEqual(session.route(), session.NO_WIFI)
         self.assertIsNone(session.route(airplane=True))
+        # Check says Airplane Mode is on: the interfaces are not believed, the loopback VPN still is asked.
+        cellular[0] = True
+        self.assertIsNone(session.route(airplane=True, force=True))
+        session.udp_echo = lambda host, data, wait: False
+        saved_tcp, saved_wait = session.tcp_echo, session.VPN_WAIT
+        self.addCleanup(lambda: (setattr(session, "tcp_echo", saved_tcp), setattr(session, "VPN_WAIT", saved_wait)))
+        session.tcp_echo, session.VPN_WAIT = lambda host, data, wait: False, 0
+        self.assertEqual(session.route(airplane=True, force=True), session.NO_VPN)
+        session.udp_echo = lambda host, data, wait: True
+        cellular[0] = False
         session._save_port(50321)
         with self.assertRaises(session.NoRoute) as e:
             session._Search()._find()
         self.assertEqual((str(e.exception), knocked), (session.OFF_WIFI, [50321, session.PAIRING_PORT]))
+
+    def test_no_loopback_is_logged_once_until_it_answers(self):
+        os.environ.pop("BARISTORE_DEVICE", None)
+        said, echo = [], [False]
+        real = (session.netinfo.wifi_joined, session.udp_echo, session.tcp_echo, session.VPN_WAIT, session.log)
+        self.addCleanup(lambda: (setattr(session.netinfo, "wifi_joined", real[0]), setattr(session, "udp_echo", real[1]),
+                                 setattr(session, "tcp_echo", real[2]), setattr(session, "VPN_WAIT", real[3]),
+                                 setattr(session, "log", real[4]), session._said.clear()))
+        session.netinfo.wifi_joined = lambda: True
+        session.udp_echo = session.tcp_echo = lambda host, data, wait: echo[0]
+        session.VPN_WAIT, session.log = 0, said.append
+        session._said.clear()
+        for _ in range(3):
+            self.assertEqual(session.route(), session.NO_VPN)
+        self.assertEqual(len(said), 1)
+        echo[0] = True
+        self.assertIsNone(session.route())
+        echo[0] = False
+        self.assertEqual(session.route(), session.NO_VPN)
+        self.assertEqual(len(said), 2)
 
     def test_a_loopback_that_hands_back_tcp_alone(self):
         # sing-box's and mihomo's loopback-address (Karing, Clash Mi) hands back TCP and no datagram: the check asks

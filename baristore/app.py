@@ -7,17 +7,33 @@ import os
 import threading
 import time
 import traceback
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
-from . import VERSION, ashell, enterprise, held, install, lcapps, state, store, switch
+from . import VERSION, ashell, enterprise, held, http, install, lcapps, links, state, store, switch, texts
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, jsjit, services, session as session_mod
 from .install import Installed
 from .log import line as log
-from .log import recent as recent_log
-from .pairing import flow
+from .pairing import flow, netinfo
 from .sign import bundle, p12
 
 DEVMODE_OFF = "Developer Mode is off. Turn it on in Settings › Privacy & Security, then try again."
+CANCELLED = "Cancelled."
+# Off Wi-Fi on mobile data (S27): Apple and downloads there, the device in Airplane Mode, each wait one the user acts on.
+MOBILE_DATA = "Join Wi-Fi, or continue on mobile data."
+WAIT_ON = "Turn on Airplane Mode."
+WAIT_OFF = "Turn off Airplane Mode."
+WAIT_VPN = "Connect the loopback VPN."
+NOT_REACHABLE = "Not reachable yet."
+AIRPLANE_OFF = "You can turn off Airplane Mode now."
+PAIR_WIFI = "Pairing needs Wi-Fi. Join Wi-Fi and try again."
+MOBILE_KEPT = 600       # seconds the answer "Continue on mobile data" is kept after its task, for a follow-up
+WAIT_POLL = 1.0         # seconds between looks at the network in a wait
+VPN_BACK = 15           # seconds the loopback VPN is waited for silently after Airplane Mode changes
+# A refresh never changes an app's version (issue 56, the owner's S23).
+NOT_LISTED = "The installed version is no longer in its source: update it."
+ON_WIFI = "Apple cannot be reached in Airplane Mode: refresh it on Wi-Fi."
 # The certificate's exports: a .p12, and the same file as .bscert for BariStore on another device (iOS takes a .p12
 # sent by AirDrop for a profile to install).
 EXPORTS = ("BariStore-Certificate.p12", "BariStore-Certificate.bscert")
@@ -25,6 +41,81 @@ EXPORTS = ("BariStore-Certificate.p12", "BariStore-Certificate.bscert")
 
 class TaskError(Exception):
     """A task's end, in words for the page."""
+
+
+class Cancelled(TaskError):
+    """The page's Cancel, heard at the task's next step (check_cancel)."""
+    def __init__(self, text=""):
+        super().__init__(text or CANCELLED)
+
+
+class Summary(TaskError):
+    """An end that says all of it: a command says it alone, without the
+    task's title before it (a refresh's line, S31)."""
+
+
+class Report:
+    """What a refresh did to each app, for its one line (S31): the apps
+    refreshed (`ok`: their identifiers), those a certificate signed, which
+    need none (`kept`, counted apart: owner), those signed again and why,
+    those not refreshed and why, those the device no longer has; what it adds
+    (LiveContainer's certificate, old copies to delete)."""
+    def __init__(self):
+        self.ok, self.kept, self.again, self.failed, self.gone, self.notes, self.jobs = [], [], [], [], [], [], []
+        self.cancelled = False
+
+    def done(self, e, again=""):
+        self.ok.append(e.bundle_id)
+        if again:
+            self.again.append((e.name, again))
+
+    def left(self, entries, why):
+        self.failed += [(e.name, why) for e in entries if e.bundle_id not in self.ok + self.kept]
+
+    def line(self, code=None):
+        """The line in `code` (the page's language when None): each part
+        translated, then put together (a reason in brackets could not be
+        told from a name by matching the whole)."""
+        code = code or texts.language()
+        say = lambda key, *a: texts.say(key, *a, code=code)
+
+        def grouped(pairs):
+            out = []
+            for name, why in pairs:
+                why = texts.tr(why, code)
+                at = next((g for g in out if g[1] == why), None)
+                if at is None:
+                    out.append(([name], why))
+                elif name not in at[0]:
+                    at[0].append(name)
+            return texts.listed(out, code)
+
+        parts = []
+        n = len(self.ok)
+        if n:
+            parts.append(say("1 app refreshed.") if n == 1 else say("{0} apps refreshed.", n))
+        until = min((e.expires for e in install.installed() if e.bundle_id in self.ok and e.expires > 0), default=0)
+        if until:
+            days = (max(until - int(time.time()), 0) + 43200) // 86400
+            valid = say("Valid for less than a day.") if days == 0 else say("Valid for 1 day.") if days == 1 \
+                else say("Valid for {0} days.", days)
+            parts[-1] = texts.clauses(parts[-1], valid, code)
+        if self.kept:
+            k = len(self.kept)
+            parts.append(say("1 app with a certificate needs no refresh.") if k == 1 else
+                         say("{0} apps with a certificate need no refresh.", k))
+        if self.again:
+            parts.append(say("Signed again: {0}.", grouped(self.again)))
+        if self.failed:
+            parts.append(say("Not refreshed: {0}.", grouped(self.failed)))
+        if self.gone:
+            names = texts.listed([(self.gone, "")], code)
+            parts.append(say("{0} is no longer on this device: BariStore forgot it." if len(self.gone) == 1 else
+                             "{0} are no longer on this device: BariStore forgot them.", names))
+        parts += [texts.tr(x, code) for x in self.notes if x]
+        if not parts:
+            parts.append(say("No apps to refresh."))
+        return ("" if code in ("ja", "zh", "zh-Hant") else " ").join(p.strip() for p in parts)
 
 
 def _bounded(f, secs, why):
@@ -79,6 +170,8 @@ ENDS = (
     ("Exporting the certificate", "Certificate exported", "Couldn't export the certificate"),
     ("Importing a certificate", "Certificate imported", "Couldn't import the certificate"),
     ("Certificate for LiveContainer", "Certificate sent to LiveContainer", "Couldn't send the certificate to LiveContainer"),
+    ("Adding sources", "Sources added", "Couldn't add the sources"),
+    ("Downloading the IPA", "IPA downloaded", "Couldn't download the IPA"),
 )
 
 
@@ -104,13 +197,42 @@ class Job:
     user trusts the Apple ID); `signed`: the apps it signed and installed;
     `moved`: those installed anew beside their copy signed by another team."""
 
-    def __init__(self, session, apple, team, udid, device_name, enterprise=None):
-        self.session, self.apple, self.team, self.udid, self.device_name = session, apple, team, udid, device_name
+    def __init__(self, session, apple, team, udid, device_name, enterprise=None, reach=None):
+        self._session, self.apple, self.team, self.udid, self.device_name = session, apple, team, udid, device_name
         self.enterprise = enterprise        # signing with the user's own certificate: no Apple ID
+        # On mobile data (S27): no device yet; `reach` opens it at the task's first step on it (App.airplane).
+        self.reach = reach
         self.shared = [None]
         self.first = False
         self.signed = []
         self.moved = []
+
+    @property
+    def cellular(self):
+        return self.reach is not None
+
+    @property
+    def session(self):
+        if self._session is None and self.reach is not None:
+            self._session = self.reach()
+        return self._session
+
+    def device_ids(self, saved):
+        """What install.shared asks the device's apps from: its session, or
+        on mobile data the list last read (`saved`), the device not yet
+        reached."""
+        return self._session if self._session is not None or not self.cellular else \
+            [d["bundle_id"] for d in saved or [] if d.get("bundle_id")]
+
+
+class Ready:
+    """An app signed and not installed yet (sign_and_install `later`): on
+    mobile data a task signs all its apps while Apple can be reached, then
+    installs them in Airplane Mode (S27)."""
+
+    def __init__(self, entry, prepared, opts, new, moved, ipa):
+        self.entry, self.prepared, self.opts, self.new, self.moved, self.ipa = entry, prepared, opts, new, moved, ipa
+        self.after = []         # what follows its install (update_one: the old IPA deleted)
 
 
 class App:
@@ -126,6 +248,19 @@ class App:
         self.on_updated = None      # set by main: the store starts again into a new build
         self.hidden_at = 0.0        # when the page last went hidden (wall time): another app came in front
         self.cancelled = threading.Event()      # the page's Cancel, for the task that waits (pairing, LiveContainer)
+        self.catalog_at = time.time()           # when the catalog was last read (refresh_old_catalog)
+        self.refresh_again = False              # the list changed while a refresh ran: one more after it
+        self.built_gen = self.listed_gen = 0    # the list's `gen` of the catalog shown, of the list shown
+        self.refreshed = threading.Event()      # no refresh runs
+        self.refreshed.set()
+        self.task_request = {}
+        self.uncancellable = False      # iOS installs what it was sent: Cancel waits for it (check_cancel)
+        self.on_mobile_data = None      # the task's answer to No Wi-Fi (mobile_data); None: not asked
+        self.mobile_until = 0.0         # until when (monotonic) a follow-up takes that answer as given
+        self.checked = threading.Event()        # the page's Check: a wait the user acts on looks at once
+        self.cert_kept = None           # (team id, certificate) Apple gave this run, which an install verified
+        self.read_once = threading.Event()      # the sources were read since the start (a link's app waits: E5)
+        self.link_seq = 0
         flow.adopt_lab_pairing()
         self.i = self._fresh_inner()
         task = stopped_task()
@@ -139,7 +274,8 @@ class App:
              "task": None, "question": None, "next_id": 0, "pairing_code": "", "pairing_waiting": False,
              "catalog": store.cached_catalog(), "sources": store.listed(), "refreshing": False,
              "device_apps": saved_device_apps(), "app_ids": None, "self_update": None, "updated": None,
-             "news": store.cached_news(), "lc_apps": lcapps.saved()}
+             "news": store.cached_news(), "lc_apps": lcapps.saved(), "imported": None, "catalog_rev": 0,
+             "link": None, "added": None}
         record = flow.load_record()
         if record:
             i["setup"].update(paired=True, udid=record.peer.udid, device_name=record.peer.name)
@@ -180,12 +316,20 @@ class App:
                     "updates": updates, "device_apps": i["device_apps"], "app_ids": i["app_ids"],
                     "lc_apps": lcapps.with_updates(i["lc_apps"], i["catalog"]), "scripts": jsjit.listed(),
                     "self_update": i["self_update"], "updated": i["updated"],
-                    "anisette_defaults": anisette.SERVERS, "log": recent_log()[-80:]}
+                    "anisette_defaults": anisette.SERVERS,
+                    # The catalog's own answer changed (the page asks for it again), or is being read.
+                    "catalog_rev": i["catalog_rev"], "refreshing": i["refreshing"],
+                    # A link to show (links.py): what it opens, once made ready.
+                    "link": {k: v for k, v in i["link"].items() if k != "read"} if i["link"] else None,
+                    # An IPA Add IPA downloaded from a link, for its page (feature 8).
+                    "added": i["added"]}
 
     def catalog(self):
         with self.lock:
             return {"apps": self.i["catalog"], "sources": self.i["sources"], "news": self.i["news"],
-                    "suggested": store.suggested(self.i["sources"]), "refreshing": self.i["refreshing"]}
+                    "suggested": store.suggested(self.i["sources"]), "refreshing": self.i["refreshing"],
+                    "offline": store.offline(),
+                    "imported": self.i["imported"], "rev": self.i["catalog_rev"]}
 
     def _task(self):
         if self.i["task"] is None:
@@ -193,20 +337,35 @@ class App:
                               "next": None}
         return self.i["task"]
 
-    def step(self, text):
+    def step(self, text, cancel=True):
+        """What the task does now; Cancel is heard here (`cancel`)."""
+        if cancel:
+            self.check_cancel()
         log("task: %s" % text)
         with self.lock:
             t = self._task()
             t["step"], t["progress"] = text, None
 
     def progress(self, text, pct):
+        self.check_cancel()
         with self.lock:
             t = self._task()
             t["step"], t["progress"] = text, min(int(pct), 100)
 
+    def check_cancel(self):
+        """Cancel (feature 17) stops a task at its next step or piece, but
+        not while iOS installs what it was sent (`uncancellable`): that ends
+        first, and the square says how."""
+        if self._cancelling() and not self.uncancellable:
+            raise Cancelled()
+
+    def _cancelling(self):
+        return self.cancelled.is_set() and threading.current_thread().name == "task"
+
     def ask(self, kind, title, message, options=()):
         """Shows a question on the page and waits for the answer (None:
-        cancelled)."""
+        cancelled, also when Cancel came first: cancel_task answers the
+        questions it finds)."""
         event = threading.Event()
         with self.lock:
             self.i["next_id"] += 1
@@ -214,6 +373,8 @@ class App:
             self.answers[qid] = [event, None]
             self.i["question"] = {"id": qid, "kind": kind, "title": title, "message": message,
                                   "options": list(options)}
+            if self._cancelling():
+                event.set()
         event.wait()
         with self.lock:
             answer = self.answers.pop(qid)[1]
@@ -240,18 +401,26 @@ class App:
         def run():
             started = time.time()
             self.cancelled.clear()
+            remembered = time.monotonic() < self.mobile_until and self.page_task(retry) and \
+                netinfo.wifi_joined() is False
             try:
                 with self.lock:
                     # "action": what the page asked for (its Picture in Picture follows pair and lc_install_local);
                     # "app": the app it is about, whose icon the page shows with the task.
                     asked = retry if isinstance(retry, dict) else {}
+                    self.task_request = dict(asked)     # what a follow-up sends again (offer_beside); not shown
+                    self.on_mobile_data = True if remembered else None
+                    self.checked.clear()
                     self.i["task"] = {"title": title, "step": "", "progress": None, "error": "", "done": False,
                                       "retry": None, "next": None, "action": _text(asked.get("action")),
                                       "app": _text(asked.get("bundle_id")) or _text(asked.get("key"))}
                 mark_task(title, retry)
                 log("task: start %s" % title)
+                summary = False
                 try:
                     result, error = (self.run_job(job) if renew else job(self)), None
+                except Summary as e:
+                    result, error, summary = None, str(e), True
                 except (TaskError, gsa.LoginError, portal_mod.PortalError, install.InstallError,
                         session_mod.OpenError, bundle.BundleError, p12.P12Error, jit.JitError,
                         services.ServiceError, RuntimeError, ValueError, OSError, TimeoutError) as e:
@@ -264,6 +433,13 @@ class App:
                 prune_files()
                 hold = held.last()
                 hold = hold if hold and hold.at > started else None
+                if self.on_mobile_data:
+                    self.mobile_until = time.monotonic() + MOBILE_KEPT
+                if self.on_mobile_data and netinfo.wifi_joined() is False and netinfo.cellular_up() is False:
+                    if error is None:
+                        result = ("%s %s" % (result or "", AIRPLANE_OFF)).strip()
+                    else:
+                        error = "%s %s" % (error, AIRPLANE_OFF)
                 with self.lock:
                     t = self._task()
                     t["done"], t["progress"], t["title"] = True, None, ended(title, error is None)
@@ -271,10 +447,13 @@ class App:
                         log("task: done %s: %s" % (title, result))
                         t["step"] = result
                     else:
-                        log("task: failed %s: %s" % (title, error))
+                        # Where it stopped too (issue 56: a refresh on the locked screen).
+                        log("task: failed %s at \"%s\": %s" % (title, t["step"], error))
+                        t["summary"] = summary
                         if hold:
                             error = "%s\n\niOS stopped a-Shell for %d s meanwhile. %s" % (error, hold.secs, held.WHY)
-                        t["error"], t["retry"] = error, retry
+                        # A follow-up offered with the error (Install beside it) stands for Try again.
+                        t["error"], t["retry"] = error, None if t.get("next") else retry
             finally:
                 self.busy_lock.release()
 
@@ -322,6 +501,26 @@ class App:
             raise TaskError("Apple ended the saved sign-in. Sign in again in Options.")
         self.login(email, password, again=True)
 
+    def cancel_task(self, wait=0.0):
+        """Asks the running task to stop at its next step (a question it
+        waits on is answered Cancel); waits up to `wait` seconds for it to
+        end. Whether no task runs now."""
+        self.cancelled.set()
+        self.checked.set()
+        with self.lock:
+            if self.i["task"] and not self.i["task"]["done"] and self.busy():
+                self.i["task"]["cancelling"] = True
+            # A question asked after this is answered as it is asked (ask).
+            waiting = list(self.answers)
+        for qid in waiting:
+            self.answer(qid, None)
+        end = time.monotonic() + wait
+        while self.busy():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.1)
+        return True
+
     def busy(self):
         if self.busy_lock.acquire(blocking=False):
             self.busy_lock.release()
@@ -340,22 +539,148 @@ class App:
 
     # --- device ------------------------------------------------------------------------------
 
-    def check_route(self, airplane=False):
+    def check_route(self, airplane=False, force=False):
         """Wi-Fi (or Airplane Mode, with `airplane`: JIT) and the loopback VPN,
         noted for setup's first step."""
-        why = session_mod.route(airplane)
+        why = session_mod.route(airplane, force)
         with self.lock:
             self.i["setup"]["vpn"] = why is None
         if why:
             raise TaskError(why)
 
-    def device(self, wait=True, airplane=False):
+    @staticmethod
+    def page_task(asked):
+        """Whether `asked` (a task's request) is one the page started: a
+        Shortcut's command and an overridden endpoint ask for Wi-Fi."""
+        return bool(isinstance(asked, dict) and asked.get("action") and not asked.get("command")
+                    and not session_mod.override_endpoint())
+
+    def mobile_data(self, jit=False):
+        """Off Wi-Fi a task the page started asks once whether to go on on
+        mobile data (S27): Apple and downloads there, the device (which takes
+        no new connection there) in Airplane Mode, where the loopback VPN
+        still carries it (the owner saw it work). Try again looks for Wi-Fi
+        again, Cancel ends the task. JIT in Airplane Mode asks nothing: the
+        device is reached as it is. Shortcuts, commands and the page's own
+        checks ask for Wi-Fi; pairing too (it does not come here)."""
+        if self.on_mobile_data is not None:
+            return self.on_mobile_data
+        if not self.page_task(self.task_request):
+            return False
+        options = ["Continue on mobile data", "Try again", "Cancel"]
+        while netinfo.wifi_joined() is False:
+            if jit and netinfo.cellular_up() is False:
+                return False
+            answer = self.ask("choice", "No Wi-Fi", MOBILE_DATA, options)
+            if answer == options[0]:
+                log("network: off Wi-Fi: the task goes on on mobile data, the device in Airplane Mode")
+                self.on_mobile_data = True
+                return True
+            if answer != options[1]:
+                raise Cancelled()
+            self.check_cancel()
+        return False
+
+    def wait_for(self, kind, step, ready, note=""):
+        """A wait the user acts on (`kind`: airplane_on, airplane_off, vpn; the
+        page shows `step` with Check): until `ready()` (looked at every
+        WAIT_POLL seconds) or the page's Check, which says True. Cancel is
+        heard."""
+        self.step(step)
+        self.checked.clear()        # a Check tapped twice before is not this wait's
+        with self.lock:
+            t = self._task()
+            t["wait"], t["note"] = kind, note
+        try:
+            while True:
+                self.check_cancel()
+                if ready():
+                    return False
+                if self.checked.wait(WAIT_POLL):
+                    self.checked.clear()
+                    self.check_cancel()
+                    log("network: Check: %s" % kind)
+                    return True
+        finally:
+            with self.lock:
+                t = self.i["task"]
+                if t:
+                    t["wait"], t["note"] = "", ""
+
+    def wait_check(self):
+        """The page's Check: the wait the task is in looks at once."""
+        self.checked.set()
+
+    def online(self, need=False):
+        """Before a step that needs the internet, on a task that went on off
+        Wi-Fi (`need`: a JIT task off Wi-Fi that needs Apple): Airplane Mode
+        off, asked for and waited for, the device's session dropped (it does
+        not last it). Whether it was."""
+        if not (self.on_mobile_data or need) or threading.current_thread().name != "task" or \
+                not self.page_task(self.task_request):
+            return False
+        if netinfo.wifi_joined() is not False or netinfo.cellular_up() is not False:
+            return False
+        self.on_mobile_data = True
+        self._drop_session()
+        forced = self.wait_for("airplane_off", WAIT_OFF,
+                               lambda: netinfo.cellular_up() is True or bool(netinfo.wifi_joined()))
+        log("network: Airplane Mode is off: the internet")
+        if not forced:
+            self.interruptible_sleep(2)     # the data connection, a moment after the radio
+        return True
+
+    def interruptible_sleep(self, secs):
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            self.check_cancel()
+            time.sleep(min(0.25, max(end - time.monotonic(), 0)))
+
+    def airplane(self):
+        """The device on mobile data (S27): Airplane Mode asked for and
+        waited for (Wi-Fi joined meanwhile will do; the page's Check says it
+        is on), the loopback VPN waited for (it reconnects), then reached. A
+        Check whose device cannot be reached stays in the wait with a
+        line saying so."""
+        note = ""
+        while True:
+            forced = self.wait_for("airplane_on", WAIT_ON,
+                                   lambda: bool(netinfo.wifi_joined()) or netinfo.cellular_up() is False, note)
+            log("network: Airplane Mode is on (or Wi-Fi joined): the device's step")
+            self.vpn_back()
+            try:
+                return self.device(airplane=True, force=forced)
+            except (TaskError, session_mod.OpenError, OSError, TimeoutError) as e:
+                if not forced:
+                    raise
+                log("network: the device did not answer after Check: %s" % e)
+                note = NOT_REACHABLE
+
+    def vpn_back(self):
+        """The loopback VPN reconnects after Airplane Mode changes: waited for
+        silently, then as a wait of its own until it answers (Check asks at
+        once)."""
+        end = time.monotonic() + VPN_BACK
+        while not session_mod.looped(0.6):
+            if time.monotonic() >= end:
+                break
+            self.check_cancel()
+            time.sleep(0.3)
+        else:
+            return
+        log("network: the loopback VPN is not back after %d s" % VPN_BACK)
+        while True:
+            self.wait_for("vpn", WAIT_VPN, lambda: session_mod.looped(0.6))
+            if session_mod.looped(0.6):
+                return
+
+    def device(self, wait=True, airplane=False, force=False):
         """A live session (reused while it works), or a clear reason why not:
         Wi-Fi and the loopback VPN first, in a moment (`airplane`: Airplane Mode
         will do, for JIT). `wait` False (the page's check): while the device's
         pairing service is being looked for, says how far rather than
         waiting."""
-        self.check_route(airplane)
+        self.check_route(airplane, force)
         while not self.session_lock.acquire(timeout=0.5):
             pct = session_mod.searching()
             if not wait and pct is not None:
@@ -420,6 +745,9 @@ class App:
                 self.session_lock.release()
 
     def pair(self):
+        # The device takes the announcement on Wi-Fi alone (docs/pairing.md § 4): no mobile data option here.
+        if not session_mod.override_endpoint() and netinfo.wifi_joined() is False:
+            raise TaskError(PAIR_WIFI)
         # Pairing itself would work without the loopback VPN, but nothing after it would.
         self.step("Checking Wi-Fi and the loopback VPN")
         self.check_route()
@@ -452,14 +780,22 @@ class App:
         self._drop_session()
         with self.lock:
             self.i["setup"].update(paired=True, udid=record.peer.udid, device_name=record.peer.name)
-        # Prove the new record works and learn Developer Mode's state now.
+        # Prove the new record works and learn Developer Mode's state now. Just after pairing the device may not
+        # take the new record at once (the owner, on a device restored from another: "paired, but" it worked
+        # right after): tried three times before it says so.
         self.step("Checking the connection")
-        try:
-            self.device()
-            return "Paired with %s." % record.peer.name
-        except Exception as e:
-            log("pair: paired, but the first connection failed: %s" % e)
-            return "Paired with %s, but not connected yet. %s" % (record.peer.name, e)
+        for wait in (2, 4, None):
+            try:
+                self.device()
+                return "Paired with %s." % record.peer.name
+            except Exception as e:
+                log("pair: paired, but the connection failed: %s" % e)
+                if wait is None:
+                    return "Paired with %s, but not connected yet. %s" % (record.peer.name, e)
+            self._drop_session()
+            for _ in range(wait * 4):
+                self.check_cancel()
+                time.sleep(0.25)
 
     # --- Apple ----------------------------------------------------------------------------------
 
@@ -467,7 +803,9 @@ class App:
         """The Apple ID's session: the one in use while its token is fresh,
         else the saved one with a new token (one the developer services
         refused is renewed). gsa.SessionEnded when Apple refuses it
-        (`run_job` asks for a sign-in then)."""
+        (`run_job` asks for a sign-in then). A task that went on off Wi-Fi
+        waits for the internet first (`online`)."""
+        self.online()
         with self.apple_lock:
             pair = self.apple_pair
             if pair and pair[1].token_fresh() and not pair[1].ended:
@@ -498,12 +836,14 @@ class App:
             return self.ask("code", "Verification code", prompt.message,
                             ["%s\t%s" % (v, label) for v, label in prompt.options])
 
+        self.online()
         self.step("Signing in to Apple")
         gs, account = gsa.login(email.strip(), password, ask, self.step, store.client())
         try:
             account.save()
         except OSError as e:
-            raise TaskError("signed in, but the session could not be saved: %s" % e)
+            log("apple: the session could not be saved: %s" % e)
+            raise TaskError("Signed in, but the session could not be saved (is the device full?).")
         self.step("Loading your team")
         teams = portal_mod.Portal(gs, account).teams()
         if not teams:
@@ -515,7 +855,7 @@ class App:
             labels = ["%s (%s)" % (t.name, "free" if t.free else t.kind) for t in teams]
             pick = self.ask("choice", "Team", "Which team signs your apps?", labels)
             if pick not in labels:
-                raise TaskError("Cancelled")
+                raise Cancelled()
             team = teams[labels.index(pick)]
         save_team(team)
         with self.lock:
@@ -527,44 +867,91 @@ class App:
 
     # --- store ------------------------------------------------------------------------------------
 
+    CATALOG_AGE = 3600      # the page coming in front refreshes a catalog older than this (seconds)
+
     def refresh_catalog(self):
         threading.Thread(target=self.refresh_catalog_now, daemon=True, name="catalog").start()
 
-    def refresh_catalog_now(self):
-        """Fetches every source again (one fetch at a time: a second call waits
-        for the running one), then makes every app's icon ready."""
-        from . import icons
+    def refresh_old_catalog(self):
+        """The page came in front: a catalog last read over an hour ago is read
+        again (BariStore can run for days; M7: no other refresh at the start)."""
         with self.lock:
-            running = self.i["refreshing"]
-            self.i["refreshing"] = True
-        if running:
-            for _ in range(200):
-                time.sleep(0.3)
-                with self.lock:
-                    if not self.i["refreshing"]:
-                        return
+            old = not self.i["refreshing"] and time.time() - self.catalog_at > self.CATALOG_AGE
+        if old:
+            log("store: the catalog is over an hour old: refreshing it")
+            self.refresh_catalog()
+
+    def refresh_catalog_now(self):
+        """Reads every source that is on again, then makes every app's icon
+        ready. One refresh at a time: asked while one runs, one more runs
+        after it (the list may have changed meanwhile), and this call waits
+        for that one (M1)."""
+        with self.lock:
+            if self.i["refreshing"]:
+                self.refresh_again = True
+                waiting = True
+            else:
+                self.i["refreshing"], waiting = True, False
+        if waiting:
+            self.refreshed.wait(180)
             return
+        self.refreshed.clear()
         try:
-            catalog, listed = store.refresh()
-        except Exception as e:
-            log("store: the refresh failed: %s" % e)
+            while True:
+                self.refresh_again = False
+                try:
+                    self.show_built(store.refresh())
+                    if store.offline():
+                        from . import doctor
+                        # Issue 60: what the network is when no source's address is found.
+                        log("store: no source's address could be found: %s; DNS %s" % (
+                            "; ".join("%s %s" % kv for kv in netinfo.summary()), doctor.dns()))
+                except Exception as e:
+                    log("store: the refresh failed: %r" % e)
+                    break
+                with self.lock:
+                    self.catalog_at = time.time()
+                    if not self.refresh_again:
+                        break
+                log("store: the list changed during the refresh: once more")
+        finally:
             with self.lock:
                 self.i["refreshing"] = False
-            return
+            self.refreshed.set()
+            self.read_once.set()
+        if not self.busy():
+            prune_files()
+        self._pictures()
+
+    def _pictures(self):
+        """Pictures no app or source shows now go; every app's icon made ready."""
+        from . import icons
+        with self.lock:
+            catalog = self.i["catalog"]
         keep = [u for a in catalog for u in a.get("screenshots", []) + [a.get("icon", "")]]
         keep += [u for e in install.installed() for u in (e.shown_icon(), e.icon_url)]
         keep += [a["icon"] for a in (lcapps.saved() or {"apps": []})["apps"]]
-        with self.lock:
-            self.i["catalog"], self.i["sources"], self.i["refreshing"] = catalog, listed, False
-            self.i["news"] = store.cached_news()
-        if not self.busy():
-            prune_files()
 
         def pictures():
             icons.prune(keep)
             icons.prefetch([a.get("icon", "") for a in catalog], icons.ICON)
 
         threading.Thread(target=pictures, daemon=True, name="icons").start()
+
+    def sources_changed(self):
+        """The catalog again from what each source gave last (no fetch), after
+        the list changed: a source added, removed, turned off or on."""
+        self.show_built(store.build())
+
+    def show_built(self, built):
+        """A catalog built, shown unless one of a newer list already is (two
+        threads may build at once: a refresh ending as a source is added)."""
+        with self.lock:
+            if built.gen >= self.listed_gen:
+                self.i["sources"], self.listed_gen = built.listed, built.gen
+            if built.gen >= self.built_gen:
+                self.i["catalog"], self.i["news"], self.built_gen = built.catalog, built.news, built.gen
+            self.i["catalog_rev"] += 1
 
     def check_updates(self):
         """My Apps › Updates › Check: every source again, and whether a newer
@@ -649,20 +1036,267 @@ class App:
         return "Saved. %s answers as %s." % (url.split("://", 1)[-1], shown)
 
     def add_source(self, url):
-        url = url.strip()
-        if not url.startswith("https://"):
-            raise TaskError("The address must start with https://")
-        listed = store.sources()
-        same = store.listed_as(listed, url)
-        if same is not None:
-            raise TaskError("You have this source already: %s." % same["name"])
-        listed.append(store.source(url, store.default_name(url) or url))
-        store.save_sources(listed)
-        self.refresh_catalog()
+        """A source added once it was read (M2, E9): its name."""
+        try:
+            s = store.add(url)
+        except store.SourceError as e:
+            raise TaskError(str(e))
+        self.sources_changed()
+        return s["name"]
 
     def remove_source(self, url):
-        store.save_sources([s for s in store.sources() if s["url"] != url])
-        self.refresh_catalog()
+        store.remove(url)
+        self.sources_changed()
+
+    def source_off(self, url, off):
+        """A source turned off (kept, not read, its apps not shown) or on
+        again (read at once)."""
+        read = None
+        if not off and store.kept(url) is None:
+            try:
+                read = store.read_source(url)
+            except store.SourceError as e:
+                log("store: %s: %s" % (url, e))
+        try:
+            store.set_off(url, off, read)
+        except store.SourceError as e:
+            raise TaskError(str(e))
+        self.sources_changed()
+
+    def order_sources(self, urls):
+        store.order(urls)
+        listed, gen = store.current()
+        with self.lock:
+            if gen >= self.listed_gen:
+                self.i["sources"], self.listed_gen = listed, gen
+                self.i["catalog_rev"] += 1
+
+    IMPORT_MOST = 500
+
+    def import_sources(self, urls):
+        """Sources > Import (E22, the owner's S13): each address read and
+        added, eight at a time, those that cannot be read left out. The
+        task's answer: how many were added, already there, could not be read;
+        each that could not, and why, for the page (`imported`)."""
+        urls = list(dict.fromkeys(u.strip() for u in urls if isinstance(u, str) and u.strip()))
+        if not urls:
+            raise TaskError("No source addresses to import.")
+        if len(urls) > self.IMPORT_MOST:
+            raise TaskError("Up to %d sources can be imported at a time." % self.IMPORT_MOST)
+        added, already, failed, lock, done = [], [], [], threading.Lock(), [0]
+        c = store.client()
+
+        def one(url):
+            if self.cancelled.is_set():
+                return
+            try:
+                s = store.add(url, c)
+                with lock:
+                    added.append(s["name"])
+            except store.SourceError as e:
+                with lock:
+                    (already if str(e).startswith("You have this source already") else failed).append(
+                        {"url": url, "why": str(e)})
+            with lock:
+                done[0] += 1
+                self.progress("Adding sources: %d of %d" % (done[0], len(urls)), done[0] * 100 / len(urls))
+
+        self.step("Adding sources: 0 of %d" % len(urls))
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(one, urls))
+        self.sources_changed()
+        with self.lock:
+            self.i["imported"] = {"added": added, "already": [x["url"] for x in already], "failed": failed,
+                                  "at": time.time()}
+            self.i["catalog_rev"] += 1
+        log("store: imported %d of %d sources (%d there, %d not read)" % (len(added), len(urls), len(already),
+                                                                         len(failed)))
+        if self.cancelled.is_set():
+            raise Cancelled("Cancelled. %s" % self.import_summary(added, already, failed))
+        return self.import_summary(added, already, failed)
+
+    @staticmethod
+    def import_summary(added, already, failed):
+        return "Added: %d · Already there: %d · Not read: %d." % (len(added), len(already), len(failed))
+
+    # --- links (links.py) ----------------------------------------------------------------------------
+
+    def open_link(self, link, window=""):
+        """A link to show on the page of `window` (an iPad's other window; ""
+        BariStore's own), made ready in the background: a source read (and
+        named as it names itself), an app found, a certificate's files
+        downloaded and checked (E5, E9, E10, E13). Its id."""
+        with self.lock:
+            self.link_seq += 1
+            link = {"id": self.link_seq, "window": window, "kind": link.get("kind", ""),
+                    "parts": list(link.get("parts", [])), "error": link.get("error", ""), "step": "reading"}
+            self.i["link"] = link
+        log("links: %s %s%s" % (link["kind"] or "a broken link", " ".join(link["parts"])[:300],
+                                " (window %s)" % window if window else ""))
+        threading.Thread(target=self._ready_link, args=(link["id"],), daemon=True, name="link").start()
+        return link["id"]
+
+    def _ready_link(self, n):
+        with self.lock:
+            link = dict(self.i["link"]) if self.i["link"] and self.i["link"]["id"] == n else None
+        if link is None:
+            return
+        try:
+            got = {} if link["error"] else self._resolve_link(link)
+        except (TaskError, store.SourceError, links.LinkError) as e:
+            got = {"error": str(e)}
+        except Exception as e:
+            log("links: %s:\n%s" % (link["kind"], traceback.format_exc()))
+            got = {"error": "BariStore ran into an error. Options › Report a problem sends us the log."}
+        with self.lock:
+            if self.i["link"] and self.i["link"]["id"] == n:
+                self.i["link"] = dict(self.i["link"], step="ready", **got)
+        log("links: %s ready%s" % (link["kind"], ": " + got["error"] if got.get("error") else ""))
+
+    def _catalog_app(self, bundle_id, source_url="", name=""):
+        """The catalog's entry and version a link to `bundle_id` opens (with
+        `source_url`, among that source's; with `name`, that app's). Apps
+        that share the identifier (LiveContainer and LiveContainer +
+        SideStore, Nuvio and Nuvio Enhanced) or sources that list it are not
+        guessed between (owner): `choices` names each app with its source,
+        the shortest name first, then the user's order of sources. Waits for
+        the sources once when it is not there yet (E5)."""
+        for attempt in (0, 1):
+            with self.lock:
+                order = {s["url"]: k for k, s in enumerate(self.i["sources"])}
+                names = {s["url"]: s["name"] for s in self.i["sources"]}
+                found = []
+                for a in self.i["catalog"]:
+                    if a.get("bundle_id") != bundle_id:
+                        continue
+                    for k, v in enumerate(a["versions"]):
+                        app = v.get("app_name") or a["name"]
+                        if (not source_url or v.get("source_url") == source_url) and (not name or app == name):
+                            found.append((len(app), order.get(v.get("source_url"), len(order)), k, app, a["key"],
+                                          v.get("source_url", "")))
+                waiting = not found and (self.i["refreshing"] or not self.read_once.is_set())
+            if found or attempt or not waiting:
+                break
+            self.read_once.wait(120)
+            self.refreshed.wait(120)
+        if not found:
+            return None
+        choices, seen = [], set()
+        for _, _, index, app, key, url in sorted(found):
+            if (app, url) not in seen:          # one row for each app of each source (its first version)
+                seen.add((app, url))
+                choices.append({"key": key, "app": app, "version": index, "source": names.get(url, url)})
+        got = {k: choices[0][k] for k in ("key", "app", "version")}
+        return dict(got, choices=choices) if len(choices) > 1 else got
+
+    def _resolve_link(self, link):
+        kind, parts = link["kind"], link["parts"]
+        if kind == "app":
+            got = self._catalog_app(parts[0])
+            if got is None:
+                raise TaskError("None of your sources has this app: %s." % parts[0])
+            return got
+        if kind == "ipa":
+            return {"url": parts[0]}
+        if kind == "certificate":
+            return self._link_certificate(parts[0], parts[1])
+        url = parts[0]
+        have = store.listed_as(store.sources(), url)
+        if have is not None:
+            if kind == "source":
+                return {"have": have["url"], "name": have["name"]}
+            got = self._catalog_app(parts[1], have["url"])
+            if got is None:
+                raise TaskError("%s does not offer this app: %s." % (have["name"], parts[1]))
+            return dict(got, have=have["url"], name=have["name"])
+        try:
+            read = store.read_source(url)
+        except store.SourceError as e:
+            raise TaskError("The source could not be read. %s" % e)
+        same = next((s for s in store.sources() if read["identifier"] and s["identifier"] == read["identifier"]), None)
+        if same is not None:
+            return self._resolve_link(dict(link, parts=[same["url"]] + parts[1:]))
+        got = {"name": read["name"], "apps": len(read["apps"]), "url": url}
+        if kind == "sourceapp":
+            kept = {}
+            for a in read["apps"]:
+                kept.setdefault(a["key"], a)        # as the catalog keeps them: the first of a key
+            apps = sorted({(len(a["name"]), a["name"]) for a in kept.values() if a.get("bundle_id") == parts[1]})
+            if not apps:
+                raise TaskError("%s does not offer this app: %s." % (read["name"], parts[1]))
+            got["app"] = apps[0][1]
+            if len(apps) > 1:
+                got["names"] = [n for _, n in apps]       # the question asks which opens (owner)
+        with self.lock:
+            if self.i["link"] and self.i["link"]["id"] == link["id"]:
+                self.i["link"]["read"] = read        # added from it, not read twice
+        return got
+
+    LINK_FILE_MOST = 1 << 20
+
+    def _link_certificate(self, p12_url, profile_url):
+        """A certificate's two files, downloaded and checked before any
+        password is asked (E10): a .p12 and a provisioning profile."""
+        def fetch(url, failed, too_big):
+            try:
+                r = store.get(store.client(), url, "*/*")
+                if not r.ok:
+                    r.close()
+                    raise TaskError("%s It answered HTTP %d." % (failed, r.status))
+                parts, size = [], 0
+                while size <= self.LINK_FILE_MOST:
+                    piece = r.chunk()
+                    if not piece:
+                        return b"".join(parts)
+                    parts.append(piece)
+                    size += len(piece)
+                r.close()
+            except http.HttpError as e:
+                log("links: %s: %s" % (url, e))
+                raise TaskError("%s %s" % (failed, store.why(e)))
+            raise TaskError(too_big)
+
+        p12_data = fetch(p12_url, "The certificate could not be downloaded.",
+                         "The certificate's file is too big to be a .p12.")
+        if not p12.is_p12(p12_data):
+            raise TaskError("The certificate's file is not a .p12.")
+        profile = fetch(profile_url, "The profile could not be downloaded.",
+                        "The profile's file is too big to be a provisioning profile.")
+        try:
+            plist = bundle.profile_plist(profile)
+        except bundle.BundleError:
+            plist = None
+        if not plist or not isinstance(plist.get("TeamIdentifier"), list):
+            raise TaskError("The profile's file is not a provisioning profile.")
+        team = plist.get("TeamName") if isinstance(plist.get("TeamName"), str) else ""
+
+        def name(url):
+            return urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])[:80]
+        return {"p12": base64.b64encode(p12_data).decode(), "profile": base64.b64encode(profile).decode(),
+                "team": team, "p12_name": name(p12_url), "profile_name": name(profile_url)}
+
+    def link_add(self, n, app=""):
+        """A link's source added, as it was read for the question (E9): its
+        name, and the app a source + app link opens in it (`app`: the one
+        chosen of those that share the identifier)."""
+        with self.lock:
+            link = self.i["link"] if self.i["link"] and self.i["link"]["id"] == n else None
+            read = link.get("read") if link else None
+        if link is None or link["kind"] not in ("source", "sourceapp") or link.get("step") != "ready":
+            raise TaskError("This link is no longer open.")
+        try:
+            s = store.add(link["parts"][0], read=read)
+        except store.SourceError as e:
+            raise TaskError(str(e))
+        self.sources_changed()
+        got = self._catalog_app(link["parts"][1], s["url"], app) if link["kind"] == "sourceapp" else None
+        got = {k: got[k] for k in ("key", "app", "version")} if got else {}
+        return {"ok": True, "message": s["name"], "url": s["url"], **got}
+
+    def link_done(self, n):
+        with self.lock:
+            if self.i["link"] and self.i["link"]["id"] == n:
+                self.i["link"] = None
 
     def team(self):
         with self.lock:
@@ -696,7 +1330,9 @@ class App:
         serial `signer` is, or the Apple ID and its team ("apple"; when none
         is named, the Apple ID if signed in, else the first certificate)."""
         self.step("Connecting")
-        s = self.device()
+        # Off Wi-Fi on mobile data (S27): the device only at its step, in Airplane Mode.
+        s = None if self.mobile_data() else self.device()
+        reach = None if s else self.airplane
         with self.lock:
             if self.i["setup"]["devmode"] is False:
                 raise TaskError(DEVMODE_OFF)
@@ -707,16 +1343,16 @@ class App:
             if signer and ent is None:
                 raise TaskError("That certificate is no longer in BariStore.")
             if ent is not None:
-                return self.enterprise_job(s, ent)
+                return self.enterprise_job(s, ent, reach)
         self.step("Checking your Apple ID")
         apple = self.apple()
         team = self.team_checked(apple)
         with self.lock:
-            udid = s.udid or self.i["setup"]["udid"]
+            udid = (s.udid if s else "") or self.i["setup"]["udid"]
             name = self.i["setup"]["device_name"]
         if not udid:
             raise TaskError("This device's UDID is unknown. Pair again (Options › Pairing).")
-        return Job(s, apple, team, udid, name or "iOS device")
+        return Job(s, apple, team, udid, name or "iOS device", reach=reach)
 
     def signed_in(self):
         with self.lock:
@@ -741,12 +1377,12 @@ class App:
             return made[signer]
         return of, made
 
-    def enterprise_job(self, s, ent):
+    def enterprise_job(self, s, ent, reach=None):
         with self.lock:
-            udid = s.udid or self.i["setup"]["udid"]
+            udid = (s.udid if s else "") or self.i["setup"]["udid"]
             name = self.i["setup"]["device_name"]
         return Job(s, None, portal_mod.Team(ent.team, ent.team_name, "enterprise", False), udid, name or "iOS device",
-                   ent)
+                   ent, reach)
 
     def downloading(self):
         """A download's progress, as the task sheet shows it."""
@@ -754,6 +1390,11 @@ class App:
             pct = done * 100 // total if total else 0
             self.progress("Downloading %d of %d MB" % (done // 1000000, max(total, done) // 1000000), pct)
         return show
+
+    def fetch(self, v):
+        """A version's IPA downloaded (the internet first: `online`)."""
+        self.online()
+        return store.download(v, self.downloading())
 
     def asker(self):
         """Questions from install.py, shown as the page's choice sheet."""
@@ -763,20 +1404,23 @@ class App:
         """What Apple says once for every app of the task (install.Shared)."""
         if job.shared[0] is None:
             job.shared[0] = install.shared(portal_mod.Portal(job.apple[0], job.apple[1]), job.team.id, job.udid,
-                                           job.device_name, job.session, self.asker())
+                                           job.device_name, job.device_ids(self.i["device_apps"]), self.asker())
+            # What the install verified: LiveContainer's certificate right after needs no Apple (`signing_cert`).
+            if job.enterprise is None:
+                self.cert_kept = (job.team.id, job.shared[0].cert)
 
     def install_version(self, key, index, opts, reuse, signer=""):
         entry, v = self._version(key, index)
         job = self.job(signer)
         started = time.monotonic()
-        ipa_path = store.download(v, self.downloading())
+        ipa_path = self.fetch(v)
         log("install: downloaded in %.1f s" % (time.monotonic() - started))
         e = Installed(original_id=entry["bundle_id"], name=v.get("app_name") or entry["name"], version=v["version"],
                       source_url=v["url"],
                       ipa_path=ipa_path, icon_url=entry["icon"], store_key=entry["key"], origin=v["source_url"],
-                      channel=v["channel"])
+                      channel=v["channel"], version_date=v.get("date", ""))
         opts = install.Options(opts.remove_extensions, opts.increased_memory, opts.icon, v.get("copy") or "",
-                               opts.main_profile)
+                               opts.main_profile, opts.keep_id)
         reuse = replacing(e, reuse)
         done = self.sign_and_install(job, ipa_path, opts, reuse, e)
         return done + self.finish(job)
@@ -785,31 +1429,133 @@ class App:
         if os.path.dirname(os.path.abspath(path)) != os.path.abspath(state.path("ipas")):
             raise TaskError("That file is not one BariStore received.")
 
-    def install_local(self, path, opts, reuse, signer=""):
-        """Installs an IPA the user picked (sent by the page into ipas/)."""
+    def fetch_ipa(self, url):
+        """Add IPA from an address (feature 8, a link's `ipa`): downloaded
+        into ipas/ as the page's upload is, a piece at a time, Cancel heard
+        between pieces; then the app inside is read for its page, which shows
+        it before anything is installed."""
+        from . import icons
+        self.online()
+        self.step("Downloading the IPA")
+        d = state.path("ipas")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "added-%s.ipa" % os.urandom(6).hex())
+        show, done = self.downloading(), 0
+        try:
+            try:
+                r = store.get(store.client(), url, "*/*")
+                if not r.ok:
+                    r.close()
+                    raise TaskError("It answered HTTP %d." % r.status)
+                total = r.content_length() or 0
+                with open(path, "wb", buffering=1 << 20) as f:
+                    while True:
+                        if self.cancelled.is_set():
+                            r.close()
+                            raise Cancelled()
+                        piece = r.chunk()
+                        if not piece:
+                            break
+                        try:
+                            f.write(piece)
+                        except OSError:
+                            r.close()
+                            raise TaskError("Cannot save the file (is the device full?).")
+                        done += len(piece)
+                        show(done, total)
+            except http.HttpError as e:
+                log("add ipa: %s: %s" % (url, e))
+                raise TaskError(store.why(e))
+            if total and done != total:
+                raise TaskError("The download broke off (%d of %d MB)." % (done // 1000000, total // 1000000))
+            info = bundle.peek(path)
+        except BaseException:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise
+        log("add ipa: %s %s from %s (%d MB)" % (info.id, info.version, url, done // 1000000))
+        with self.lock:
+            n = (self.i["added"] or {}).get("id", 0) + 1
+            self.i["added"] = {"id": n, "path": path, "url": url, "name": info.name, "bundle_id": info.id,
+                               "version": info.version, "size": done, "icon_url": icons.ipa_icon_url(path),
+                               "info": {"extensions": info.extensions, "removable": info.removable}}
+        return "%s %s" % (info.name, info.version)
+
+    def install_local(self, path, opts, reuse, signer="", url=""):
+        """Installs an IPA the user picked (sent by the page into ipas/), or
+        downloaded from `url` (kept: a refresh after its file was cleared
+        downloads it again)."""
         from . import icons
         self._received(path)
         info = bundle.peek(path)
         job = self.job(signer)
         e = Installed(original_id=info.id, name=info.name, version=info.version, ipa_path=path,
-                      icon_url=icons.ipa_icon_url(path))
+                      icon_url=icons.ipa_icon_url(path), source_url=url)
         reuse = replacing(e, reuse)
         done = self.sign_and_install(job, path, opts, reuse, e)
         return done + self.finish(job)
 
-    def sign_and_install(self, job, ipa, opts, reuse, entry):
+    def sign_and_install(self, job, ipa, opts, reuse, entry, later=False):
         """Signs and installs `ipa` as `entry`. When iOS refuses an app whose
         extensions were signed with its profile (Use main profile), the user
         picks another way (`main_profile_refused`), and the next try keeps
-        the App ID and the identifiers the refused one had."""
+        the App ID and the identifiers the refused one had. `later`: signed
+        only, its Ready for install_ready (on mobile data, S27)."""
         new = not entry.bundle_id
+        if new and job.enterprise is not None and opts.keep_id:
+            self.not_beside_its_copy(job, ipa)
+        if later:
+            return self.held(self._prepare(job, ipa, opts, reuse, entry, new))
         try:
-            return self._sign_and_install(job, ipa, opts, reuse, entry, new)
+            return self._put(job, self._prepare(job, ipa, opts, reuse, entry, new))
         except services.ServiceError as e:
-            other = self.main_profile_refused(job, e, opts, entry)
+            self.beside_refused(job, e, opts, entry, new)
+            # Its App IDs and profiles again, from Apple: Airplane Mode keeps it from there.
+            other = None if job.cellular else self.main_profile_refused(job, e, opts, entry)
             if other is None:
                 raise
-            return self._sign_and_install(job, ipa, other, install.Reuse(), entry, new)
+            return self._put(job, self._prepare(job, ipa, other, install.Reuse(), entry, new))
+
+    def install_ready(self, job, ready):
+        """The install of an app signed earlier (sign_and_install `later`)."""
+        try:
+            return self._put(job, ready)
+        except services.ServiceError as e:
+            self.beside_refused(job, e, ready.opts, ready.entry, ready.new)
+            raise
+
+    def beside_refused(self, job, error, opts, entry, new):
+        """iOS refused an app kept under its own identifier where its App
+        Store copy is (issue 57): said so, with Install beside it."""
+        if new and job.enterprise is not None and opts.keep_id and entry.bundle_id == entry.original_id \
+                and "applicationidentifier" in str(error).lower().replace(" ", "").replace("-", ""):
+            self.offer_beside(entry.name)
+
+    def not_beside_its_copy(self, job, ipa):
+        """Keep the original identifier (issue 57) puts an app where its own
+        copy from the App Store (or another's) is: iOS refuses one signed by
+        another team in its place. Said before anything is signed, with
+        Install beside it (the identifier BariStore gives it). On mobile data
+        the device's last list is looked at."""
+        info = bundle.peek(ipa)
+        try:
+            if not job.cellular:
+                self.load_device_apps()
+        except Exception as e:
+            log("install: the device's apps could not be read (%s): its last list is looked at" % e)
+        with self.lock:
+            there = any(d.get("bundle_id") == info.id for d in self.i["device_apps"] or [])
+        if there and not any(e.bundle_id == info.id for e in install.installed()):
+            self.offer_beside(info.name)
+
+    def offer_beside(self, name):
+        with self.lock:
+            asked = dict(self.task_request)
+        if asked.get("action"):
+            self.offer_next(dict(asked, label="Install beside it", keep_id=False))
+        raise TaskError("%s from the App Store is on this device: iOS does not let another copy take its place." % name)
 
     def main_profile_refused(self, job, error, opts, entry):
         """How to install an app iOS refused with its extensions on its
@@ -832,12 +1578,14 @@ class App:
         pick = self.ask("choice", "Main profile refused",
                         "iOS refused %s with its extensions on the main profile." % entry.name, options)
         if pick == each:
-            return install.Options(opts.remove_extensions, opts.increased_memory, opts.icon, opts.copy, False)
+            return install.Options(opts.remove_extensions, opts.increased_memory, opts.icon, opts.copy, False,
+                                   opts.keep_id)
         if pick == without:
-            return install.Options(True, opts.increased_memory, opts.icon, opts.copy)
+            return install.Options(True, opts.increased_memory, opts.icon, opts.copy, keep_id=opts.keep_id)
         return None
 
-    def _sign_and_install(self, job, ipa, opts, reuse, entry, new):
+    def _prepare(self, job, ipa, opts, reuse, entry, new):
+        """Everything before the device: App IDs, profiles, the signing."""
         previous = (entry.bundle_id, dict(entry.ids)) if entry.bundle_id else None
         moved = None
         if previous and entry.team != job.team.id and (entry.team or job.enterprise is not None):
@@ -847,48 +1595,72 @@ class App:
         if job.enterprise is not None:
             prepared = enterprise.prepare_and_sign(job.enterprise, ipa, opts, previous, self.step, self.progress)
         else:
-            ctx = install.Context(job.apple[0], job.apple[1], job.team, job.udid, job.device_name, job.session,
-                                  self.asker(), reuse, previous)
+            ctx = install.Context(job.apple[0], job.apple[1], job.team, job.udid, job.device_name,
+                                  job.device_ids(self.i["device_apps"]), self.asker(), reuse, previous)
             prepared = install.prepare_and_sign(ctx, job.shared, ipa, opts, self.step, self.progress)
         if not entry.version:
             entry.version = prepared.version
+        got = bundle.peek(ipa)
+        entry.ipa_version, entry.ipa_build = got.version, got.build
         entry.bundle_id, entry.kind, entry.cert_serial = prepared.main_id, prepared.kind, prepared.cert_serial
         entry.ids, entry.increased_memory = prepared.ids, prepared.increased_memory
         entry.jit_requests, entry.jit_read = prepared.requests, True
         entry.team, entry.expires, entry.custom_icon, entry.options = job.team.id, prepared.expires, opts.icon, opts
+        return Ready(entry, prepared, opts, new, moved, ipa)
+
+    def held(self, ready):
+        """A Ready kept while others are signed: its signed IPA in a file of
+        its own (the next signing writes signed.ipa again)."""
+        path = install.signed_path()[:-len(".ipa")] + "-%s.ipa" % os.urandom(4).hex()
+        os.replace(ready.prepared.path, path)
+        ready.prepared.path = path
+        return ready
+
+    def _put(self, job, ready):
+        """The app signed (`ready`) sent to the device and installed."""
+        entry, prepared, opts, new, moved = ready.entry, ready.prepared, ready.opts, ready.new, ready.moved
         started = time.monotonic()
 
         def status(stage, pct):
             self.progress("%s %d%%" % ("Sending" if stage == "Sending" else "Installing", pct), pct)
 
-        install.install_signed(job.session, prepared.path, entry, status)
-        log("install: sent and installed %d MB in %.1f s" % (prepared.size // 1000000,
-                                                                 time.monotonic() - started))
-        if moved:
-            log("install: %s is %s now; %s, signed by another team, stays until it expires" % (
-                entry.name, entry.bundle_id, moved))
-            install.save_installed([e for e in install.installed() if e.bundle_id != moved])
-            job.moved.append(entry.name)
-        record = flow.load_record()
-        if record and install.reads_pairing_file(entry.kind):
-            self.step("Giving the app the pairing file")
-            try:
-                install.place_pairing_file(job.session, prepared.main_id, entry.kind, record)
-            except Exception as e:
-                log("install: pairing file not placed: %s" % e)
-        with self.lock:
-            self.i["app_ids"] = None
-        # A new app and no other: the user has not trusted the Apple ID yet (one that replaced another
-        # under its App ID keeps that one's trust).
-        first = new and len(install.installed()) <= 1
-        job.first = job.first or first
-        job.signed.append(entry.bundle_id)
-        memory = " Apple did not add Increased Memory Limit to its profile." \
-            if opts.increased_memory and not prepared.increased_memory else ""
-        trust = (" First trust %s in Settings › General › VPN & Device Management." % (
-            job.team.name if job.enterprise else "your Apple ID")) if first else ""
-        old = " Delete its old copy." if moved else ""
-        return "%s is installed.%s%s%s" % (entry.name, old, memory, trust)
+        session = job.session       # on mobile data: Airplane Mode first (S27), Cancel heard meanwhile
+        self.check_cancel()
+        self.uncancellable = True
+        # From here the app is iOS's: Cancel waits for its end (the pairing file too).
+        try:
+            install.install_signed(session, prepared.path, entry, status)
+            log("install: sent and installed %d MB in %.1f s" % (prepared.size // 1000000,
+                                                                     time.monotonic() - started))
+            if moved:
+                log("install: %s is %s now; %s, signed by another team, stays until it expires" % (
+                    entry.name, entry.bundle_id, moved))
+                install.save_installed([e for e in install.installed() if e.bundle_id != moved])
+                job.moved.append(entry.name)
+            record = flow.load_record()
+            if record and install.reads_pairing_file(entry.kind):
+                self.step("Giving the app the pairing file")
+                try:
+                    install.place_pairing_file(session, prepared.main_id, entry.kind, record)
+                except Exception as e:
+                    log("install: pairing file not placed: %s" % e)
+            with self.lock:
+                self.i["app_ids"] = None
+            # A new app and no other: the user has not trusted the Apple ID yet (one that replaced another
+            # under its App ID keeps that one's trust).
+            first = new and len(install.installed()) <= 1
+            job.first = job.first or first
+            job.signed.append(entry.bundle_id)
+            memory = " Apple did not add Increased Memory Limit to its profile." \
+                if opts.increased_memory and not prepared.increased_memory else ""
+            trust = (" First trust %s in Settings › General › VPN & Device Management." % (
+                job.team.name if job.enterprise else "your Apple ID")) if first else ""
+            old = " Delete its old copy." if moved else ""
+            for then in ready.after:
+                then()
+            return "%s is installed.%s%s%s" % (entry.name, old, memory, trust)
+        finally:
+            self.uncancellable = False
 
     def finish(self, job):
         """The end of an install, update or refresh: LiveContainer, signed by
@@ -909,10 +1681,11 @@ class App:
             self.offer_next({"label": "Give LiveContainer the certificate", "action": "lc_certificate",
                              "bundle_id": lc.bundle_id, "name": lc.name})
 
-        if job.first:
+        # Cancelled meanwhile: the apps are installed, the button gives it later.
+        if job.first or self.cancelled.is_set():
             offer()
             return " Then give %s the certificate: it opens and stores it for its JIT-less mode." % lc.name
-        self.step("Giving %s the certificate" % lc.name)
+        self.step("Giving %s the certificate" % lc.name, cancel=False)
         if self.give_certificate(cert):
             return " %s opened and stored the certificate for its JIT-less mode." % lc.name
         log("livecontainer: the certificate was not sent")
@@ -933,117 +1706,165 @@ class App:
 
     def refresh(self, entries):
         """Each app with what signed it (signer_of): the Apple ID's apps by
-        refresh_apple, the certificates' by refresh_enterprise. One answer
-        for all, short: a Shortcut shows it."""
-        groups, of = {}, self.jobs()[0]
+        refresh_apple, the certificates' by refresh_enterprise; a signer that
+        cannot be reached leaves its apps as they are and the others go on.
+        One line for all, in the page's language (S31): a Shortcut shows it,
+        nothing before it (Summary)."""
+        report, certs, groups = Report(), enterprise.load_all(), {}
         for e in entries:
-            groups.setdefault(id(of(e)), (of(e), []))[1].append(e)
-        if len(groups) == 1:
-            job, group = next(iter(groups.values()))
-            return self.refresh_with(job, group, True)
-        texts, failed = [], False
-        for job, group in groups.values():
+            groups.setdefault(self.signer_of(e, certs), []).append(e)
+        for signer, group in groups.items():
+            if report.cancelled:
+                report.left(group, CANCELLED)
+                continue
             try:
-                texts.append(self.refresh_with(job, group, False))
-            except TaskError as err:
-                texts.append(str(err))
-                failed = True
-        text = " ".join(t for t in texts if t)
-        if failed:
-            raise TaskError(text)
-        return text
+                job = self.job(signer)
+                report.jobs.append(job)
+                if job.enterprise is not None:
+                    self.refresh_enterprise(job, group, report)
+                else:
+                    self.refresh_apple(job, group, report)
+            except Cancelled:
+                report.cancelled = True
+                report.left(group, CANCELLED)
+            except (gsa.SessionEnded, portal_mod.SessionEnded):
+                raise
+            except Exception as e:
+                log("refresh: %s: %s: %s" % (", ".join(x.name for x in group), type(e).__name__, e))
+                report.left(group, str(e) or type(e).__name__)
+        for job in report.jobs:
+            if report.cancelled:
+                break
+            try:
+                report.notes.append(self.finish(job))
+            except Cancelled:
+                report.cancelled = True
+        log("refresh: %s" % report.line("en"))
+        if report.failed:
+            raise Summary(report.line())
+        return report.line()
 
-    def refresh_with(self, job, entries, alone):
-        return self.refresh_enterprise(job, entries, alone) if job.enterprise is not None else \
-            self.refresh_apple(job, entries)
-
-    def refresh_apple(self, job, entries):
+    def refresh_apple(self, job, entries, report):
         """Asks Apple once for what every app needs; apps deleted on the device
         are forgotten (never installed again, their App IDs left to expire).
         Every app that can takes the quick refresh, all in one pass (new
         profiles, nothing signed or sent); the others are signed and
-        installed again, one after another, with what Apple already said."""
+        installed again, one after another, with what Apple already said,
+        and the answer says why (issue 56). On mobile data (S27) all that
+        needs Apple comes first, then the device's part, in Airplane Mode."""
         started = time.monotonic()
         self.step("Checking the certificate, App IDs and apps")
         self.ensure_shared(job)
         sh = job.shared[0]
-        gone = self.forget_missing(sh.on_device)
+        # On mobile data the device's list is the one last read: no app is forgotten by it.
+        gone = [] if job.cellular else self.forget_missing(sh.on_device)
+        report.gone += [g.name for g in gone]
         gone_ids = {g.bundle_id for g in gone}
         entries = [e for e in entries if e.bundle_id not in gone_ids]
-        results = install.refresh_profiles(portal_mod.Portal(job.apple[0], job.apple[1]), job.team.id, job.session,
-                                           entries, sh, self.step)
-        refreshed, slow = [], []
-        saved = install.installed()
+        fetched = install.fetch_profiles(portal_mod.Portal(job.apple[0], job.apple[1]), job.team.id, entries, sh,
+                                         self.step)
+        slow = [(e, plan) for e, plan in zip(entries, fetched[1]) if not isinstance(plan, list)]
+        for e, plan in slow:
+            log("refresh: %s: no quick refresh (%s): signed again" % (e.name, plan[0]))
+        readies = self.sign_all(job, [(e, plan[1]) for e, plan in slow], report) if job.cellular else []
+        if report.cancelled:
+            report.left(entries, CANCELLED)
+            return
+        results = install.install_profiles(lambda: job.session, fetched, self.step)
+        saved, more = install.installed(), []
         for e, r in zip(entries, results):
             if r[0] == "ok":
-                log("refresh: %s: new profiles installed, nothing re-signed" % e.name)
+                log("refresh: %s: new profiles installed, nothing signed again" % e.name)
                 for s in saved:
                     if s.bundle_id == e.bundle_id:
                         s.expires, s.cert_serial = r[1], r[2]
-                refreshed.append(e.bundle_id)
-            else:
-                log("refresh: %s: quick refresh not possible (%s); signing again" % (e.name, r[1]))
-                slow.append(e)
+                report.done(e)
+            elif not any(x is e for x, _ in slow):
+                log("refresh: %s: its new profiles were not installed (%s): signed again" % (e.name, r[1]))
+                more.append((e, r[2]))
         install.save_installed(saved)
-        log("refresh: %d app(s) by new profiles in %.1f s" % (len(refreshed), time.monotonic() - started))
-        failed = []
-        for n, e in enumerate(slow):
-            if len(slow) > 1:
-                with self.lock:
-                    self._task()["title"] = "Signing again: %d of %d" % (n + 1, len(slow))
-            try:
-                self.resign(job, e)
-                refreshed.append(e.bundle_id)
-            except Exception as err:
-                log("refresh: %s: %s" % (e.name, err))
-                failed.append("%s: %s" % (e.name, err))
-        lc = self.finish(job)
-        until = min((x.expires for x in install.installed() if x.bundle_id in refreshed and x.expires > 0),
-                    default=None)
-        more = ""
-        if until:
-            days = (max(until - int(time.time()), 0) + 43200) // 86400
-            more = " for less than a day" if days == 0 else " for 1 more day" if days == 1 else \
-                " for %d more days" % days
-        # Short, for the Refresh all Shortcut's answer too (owner, 1.2.4-alpha.1).
-        if not refreshed:
-            text = ""
-        elif not failed:
-            text = "All apps are refreshed%s." % more
+        log("refresh: %d app(s) by new profiles in %.1f s" % (len(report.ok), time.monotonic() - started))
+        if job.cellular:
+            # Apple is out of reach in Airplane Mode: these wait for Wi-Fi.
+            report.failed += [(e.name, ON_WIFI) for e, _ in more]
+            self.install_all(job, readies, report)
         else:
-            names = [e.name for e in install.installed() if e.bundle_id in refreshed]
-            text = "Refreshed%s: %s." % (more, ", ".join(names))
-        if gone:
-            names = [g.name for g in gone]
-            text = "%s%s%s %s no longer on this device: BariStore forgot %s." % (
-                text, " " if text else "", ", ".join(names), "is" if len(names) == 1 else "are",
-                "it" if len(names) == 1 else "them")
-        text += lc
-        if failed:
-            raise TaskError("%s%sNot refreshed: %s" % (text, " " if text else "", "; ".join(failed)))
-        return text.strip()
+            self.resign_all(job, [(e, plan[1]) for e, plan in slow] + more, report)
 
-    def refresh_enterprise(self, job, entries, alone=True):
+    def refresh_enterprise(self, job, entries, report):
         """With an enterprise certificate there is no profile to renew: apps
         signed with another certificate (an Apple ID's, when no one is
         signed in now) are signed again with it; the others last as long as
         its profile."""
-        others = [e for e in entries if e.cert_serial != job.enterprise.serial]
-        failed = []
-        for e in others:
+        others = []
+        for e in entries:
+            if e.cert_serial == job.enterprise.serial:
+                report.kept.append(e.bundle_id)
+            else:
+                others.append((e, install.ANOTHER_CERTIFICATE))
+        self.resign_all(job, others, report)
+        if job.moved:
+            report.notes.append(("Delete the old copy of %s." if len(job.moved) == 1 else
+                                 "Delete the old copies of %s.") % ", ".join(job.moved))
+
+    def resign_all(self, job, apps, report):
+        """The apps a refresh signs again (each with why), one after another;
+        on mobile data all signed first, then installed (S27). Cancel stops
+        before the next."""
+        if job.cellular:
+            self.install_all(job, self.sign_all(job, apps, report), report)
+            return
+        for n, (e, why) in enumerate(apps):
+            self.title_of(n, len(apps), "Signing again: %d of %d")
             try:
                 self.resign(job, e)
+                report.done(e, why)
+            except Cancelled:
+                report.cancelled = True
+                report.left([x for x, _ in apps[n:]], CANCELLED)
+                return
             except Exception as err:
-                log("refresh: %s: %s" % (e.name, err))
-                failed.append("%s: %s" % (e.name, err))
-        until = time.strftime("%d %b %Y", time.localtime(job.enterprise.json()["expires"] or time.time()))
-        text = "All apps are signed until %s." % until if alone else \
-            "Apps of %s are signed until %s." % (job.team.name, until)
-        if job.moved:
-            text += " Delete the old %s of %s." % ("copy" if len(job.moved) == 1 else "copies", ", ".join(job.moved))
-        if failed:
-            raise TaskError("Not refreshed: %s" % "; ".join(failed))
-        return text
+                self.failed_app(report, e, err)
+
+    def sign_all(self, job, apps, report):
+        """On mobile data: each app signed (its IPA downloaded again if it
+        was cleared) while Apple can be reached; their Readies, with why."""
+        out = []
+        for n, (e, why) in enumerate(apps):
+            self.title_of(n, len(apps), "Signing again: %d of %d")
+            try:
+                out.append((e, why, self.resign(job, e, later=True)))
+            except Cancelled:
+                report.cancelled = True
+                report.left([x for x, _ in apps[n:]], CANCELLED)
+                break
+            except Exception as err:
+                self.failed_app(report, e, err)
+        return [] if report.cancelled else out
+
+    def install_all(self, job, readies, report):
+        """The apps sign_all signed, installed one after another."""
+        for n, (e, why, ready) in enumerate(readies):
+            try:
+                self.install_ready(job, ready)
+                report.done(e, why)
+            except Cancelled:
+                report.cancelled = True
+                report.left([x for x, _, _ in readies[n:]], CANCELLED)
+                return
+            except Exception as err:
+                self.failed_app(report, e, err)
+
+    def title_of(self, n, count, title):
+        if count > 1:
+            with self.lock:
+                self._task()["title"] = title % (n + 1, count)
+
+    def failed_app(self, report, e, err):
+        with self.lock:
+            at = self._task()["step"]
+        log("refresh: %s: %s at \"%s\": %s" % (e.name, type(err).__name__, at, err))
+        report.failed.append((e.name, str(err) or type(err).__name__))
 
     def forget_missing(self, on_device):
         """Records of apps the device no longer has (deleted on its Home
@@ -1063,17 +1884,67 @@ class App:
                 self.i["app_ids"] = None
         return gone
 
-    def resign(self, job, entry):
-        """The full refresh: signed and installed again from the cached IPA
-        (downloaded again when the cache was cleared), with its options."""
+    def resign(self, job, entry, later=False):
+        """The full refresh: signed and installed again from its stored IPA,
+        with its options; that IPA cleared, its version downloaded again
+        (same_version). `later`: signed only (sign_all)."""
         if not os.path.isfile(entry.ipa_path):
-            # Cleared from the cache: download it again from where it came from.
-            if not entry.source_url:
-                raise TaskError("The IPA this app was installed from is gone. Add it again with Add IPA.")
-            v = {"source": "", "source_url": "", "channel": "", "version": entry.version, "date": "",
-                 "url": entry.source_url, "size": 0, "sha256": "", "min_os": "", "notes": "", "warning": ""}
-            entry.ipa_path = store.download(v, self.downloading())
-        return self.sign_and_install(job, entry.ipa_path, entry.signing_options(), install.Reuse(), entry)
+            entry.ipa_path = self.same_version(entry)
+        return self.sign_and_install(job, entry.ipa_path, entry.signing_options(), install.Reuse(), entry, later)
+
+    def same_version(self, e):
+        """A refresh never changes an app's version (issue 56): its stored
+        IPA cleared, the version installed is downloaded again, as a source
+        lists it now (where it came from first), else from the address it
+        came from; what came is read and must be that version (an address
+        such as "latest" gives the newest). Else the app is left as it is
+        and the answer says to update it (S23)."""
+        listed = self.listed_same(e)
+        if listed is None and not e.source_url:
+            raise TaskError("The IPA this app was installed from is gone. Add it again with Add IPA.")
+        v = listed or {"source": "", "source_url": "", "channel": "", "version": e.version, "date": "",
+                       "url": e.source_url, "size": 0, "sha256": "", "min_os": "", "notes": "", "warning": ""}
+        log("refresh: %s: its stored IPA was cleared: %s %s again from %s" % (
+            e.name, e.ipa_version or e.version, "as listed" if listed else "from where it came", v["url"]))
+        try:
+            path = self.fetch(v)
+        except RuntimeError as err:
+            if listed:
+                raise
+            log("refresh: %s: %s" % (e.name, err))
+            raise TaskError(NOT_LISTED)
+        try:
+            got = bundle.peek(path)
+        except bundle.BundleError as err:
+            got = None
+            log("refresh: %s: %s" % (e.name, err))
+        same = got is not None and got.id == e.original_id and (
+            (got.version, got.build) == (e.ipa_version, e.ipa_build) if e.ipa_version else
+            store.same_version(got.version, got.build, e.version))
+        if not same:
+            log("refresh: %s: that is %s, not the version installed (%s): not signed" % (
+                e.name, "%s %s (%s)" % (got.id, got.version, got.build) if got else "no IPA",
+                "%s (%s)" % (e.ipa_version, e.ipa_build) if e.ipa_version else e.version))
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise TaskError(NOT_LISTED)
+        return path
+
+    def listed_same(self, e):
+        """The version `e` has, as the catalog lists it now: from the source
+        and channel it came from first, else from any that lists its app."""
+        with self.lock:
+            origin = self.origin(e)
+            found = []
+            for a in self.i["catalog"]:
+                if (a["key"] != e.store_key) if e.store_key else (a["bundle_id"] != e.original_id):
+                    continue
+                for v in a["versions"]:
+                    if v["version"] == e.version and v["url"]:
+                        found.append((v["source_url"] != origin, v["channel"] != e.channel, len(found), dict(v)))
+        return min(found)[3] if found else None
 
     def origin(self, e):
         """The address of the source an installed app came from, as the list
@@ -1101,11 +1972,11 @@ class App:
         return None
 
     def updates(self):
-        """Installed apps whose source offers another version."""
+        """Installed apps whose source offers a newer version (store.newer)."""
         out = []
         for e in install.installed():
             o = self.offer(e)
-            if o and o[2]["version"] and o[2]["version"] != e.version:
+            if o and o[2]["version"] and store.newer(o[2], e.version, e.version_date):
                 out.append({"bundle_id": e.bundle_id, "name": e.name, "icon_url": e.shown_icon(), "from": e.version,
                             "to": o[2]["version"]})
         return out
@@ -1120,7 +1991,11 @@ class App:
         done = self.update_one(job, bundle_id)
         return done + self.finish(job)
 
-    def update_one(self, job, bundle_id):
+    def update_one(self, job, bundle_id, later=False):
+        """The newer version over the app; `later`: signed only, its Ready
+        (update_all on mobile data, S27). Its old IPA goes once the new one
+        is installed (feature 20: an update that fails leaves the app as it
+        was, its IPA too)."""
         entries = install.installed()
         e = next((x for x in entries if x.bundle_id == bundle_id), None)
         if e is None:
@@ -1129,40 +2004,67 @@ class App:
         if o is None:
             raise TaskError("Its source no longer offers it.")
         v = o[2]
-        path = store.download(v, self.downloading())
+        path = self.fetch(v)
         old, e.ipa_path = e.ipa_path, path
-        if old != path and not any(x.bundle_id != e.bundle_id and x.ipa_path == old for x in entries):
-            try:
-                os.remove(old)
-            except OSError:
-                pass
-        e.version, e.source_url = v["version"], v["url"]
+        e.version, e.source_url, e.version_date = v["version"], v["url"], v.get("date", "")
+
+        def drop_old():
+            if old != path and not any(x.ipa_path == old for x in install.installed()):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        done = "%s is updated to %s." % (e.name, v["version"])
+        if later:
+            ready = self.sign_and_install(job, e.ipa_path, e.signing_options(), install.Reuse(), e, later=True)
+            ready.after.append(drop_old)
+            return ready, done
         self.sign_and_install(job, e.ipa_path, e.signing_options(), install.Reuse(), e)
-        return "%s is updated to %s." % (e.name, v["version"])
+        drop_old()
+        return done
 
     def update_all(self):
         """Every update in one task: the device, the Apple ID and what Apple
-        says for all of them are asked for once."""
+        says for all of them are asked for once. On mobile data (S27) every
+        app is downloaded and signed first, then all are installed."""
         listed = self.updates()
         if not listed:
             return "No updates found."
         of, made = self.jobs()
-        failed = []
+        failed, readies = [], []
         for n, u in enumerate(listed):
-            with self.lock:
-                self._task()["title"] = "Updating %d of %d" % (n + 1, len(listed))
+            self.title_of(n, len(listed), "Updating %d of %d")
             try:
                 e = next((x for x in install.installed() if x.bundle_id == u["bundle_id"]), None)
                 if e is None:
                     raise TaskError("BariStore did not install this app.")
-                self.update_one(of(e), u["bundle_id"])
+                job = of(e)
+                if job.cellular:
+                    readies.append((u, job, self.update_one(job, u["bundle_id"], later=True)[0]))
+                else:
+                    self.update_one(job, u["bundle_id"])
+            except Cancelled:
+                failed += ["%s: %s" % (x["name"], CANCELLED) for x in listed[n:]]
+                readies = []
+                break
+            except Exception as err:
+                log("update: %s: %s" % (u["name"], err))
+                failed.append("%s: %s" % (u["name"], err))
+        for n, (u, job, ready) in enumerate(readies):
+            try:
+                self.install_ready(job, ready)
+            except Cancelled:
+                failed += ["%s: %s" % (x[0]["name"], CANCELLED) for x in readies[n:]]
+                break
             except Exception as err:
                 log("update: %s: %s" % (u["name"], err))
                 failed.append("%s: %s" % (u["name"], err))
         lc = "".join(self.finish(job) for job in made.values())
+        done = len(listed) - len(failed)
+        updated = ("1 app updated." if done == 1 else "%d apps updated." % done) if done else ""
         if failed:
-            raise TaskError("\n".join(failed))
-        return "%d app%s updated.%s" % (len(listed), "" if len(listed) == 1 else "s", lc)
+            raise TaskError("\n".join(([updated] if updated else []) + failed) + lc)
+        return updated + lc
 
     def custom_app_id(self, typed):
         """The install sheet's custom App ID: what was typed, checked, with
@@ -1328,7 +2230,7 @@ class App:
             while not share.done():
                 time.sleep(0.5)
                 if self.cancelled.is_set():
-                    raise TaskError("Cancelled.")
+                    raise Cancelled()
                 sent, size = share.sent(), share.size
                 if sent != last_sent:
                     last_sent, last_at = sent, time.monotonic()
@@ -1357,8 +2259,9 @@ class App:
     # --- Apple ID: App IDs, certificates ---------------------------------------------------------
 
     def check_self_update(self):
-        """Whether the branch BariStore updates from holds a newer build (My
-        Apps › Updates shows BariStore then)."""
+        """The newer build the branch BariStore updates from holds, if any:
+        My Apps › Updates shows BariStore then, with that version and the
+        one it has (E21)."""
         from . import update
         newer = update.newer_available()
         with self.lock:
@@ -1380,7 +2283,7 @@ class App:
         except Exception as e:
             log("apps: the device's apps are unknown (%s)" % e)
         with self.lock:
-            self.i["app_ids"] = {"list": label_app_ids(ids, apps, install.installed()),
+            self.i["app_ids"] = {"list": label_app_ids(ids, apps, install.installed(), team.id),
                                  "left": max(portal_mod.FREE_APP_IDS - len(ids), 0), "max": portal_mod.FREE_APP_IDS,
                                  "free": team.free}
 
@@ -1407,6 +2310,7 @@ class App:
 
     def revoke_certificate(self, serial):
         apple = self.apple()
+        self.cert_kept = None
         self.step("Revoking the certificate")
         portal_mod.Portal(apple[0], apple[1]).revoke(self.team().id, serial)
         log("certificates: revoked %s" % serial)
@@ -1421,10 +2325,16 @@ class App:
             (certs[0] if certs and not self.signed_in() else None)
         if ent is not None:
             return portal_mod.DevCert(ent.cert_der, ent.key, ent.serial, "")
-        apple = self.apple()
         team = self.team()
+        kept = self.cert_kept
+        if kept and kept[0] == team.id and self.signed_in():
+            log("certificate: the one the last install verified is used, no Apple")
+            return kept[1]
+        apple = self.apple()
         self.step("Loading the signing certificate")
-        return install.certificate(portal_mod.Portal(apple[0], apple[1]), team.id, self.asker())
+        cert = install.certificate(portal_mod.Portal(apple[0], apple[1]), team.id, self.asker())
+        self.cert_kept = (team.id, cert)
+        return cert
 
     def export_certificate(self, bscert=False):
         """Options › Apple ID › Certificates › Export: a .p12 with a new
@@ -1449,6 +2359,7 @@ class App:
             raise TaskError("That file is not a .p12.")
         cert, key = p12.open_p12(data, password)
         apple = self.apple()
+        self.cert_kept = None
         self.step("Checking the certificate with Apple")
         serial = portal_mod.Portal(apple[0], apple[1]).adopt(self.team().id, cert, key)
         log("certificates: imported %s; BariStore signs with it now" % serial)
@@ -1544,24 +2455,76 @@ class App:
         return jit.enable(s, lambda: self._open_session(record), bundle_id, name, self.step, script, arguments, js)
 
     def jit_device(self):
-        """The device, its developer disk image installed (asked once), for JIT."""
-        s = self.device(airplane=True)
+        """The device, its developer disk image installed (asked once), for
+        JIT: on Wi-Fi as 1.4.4 did, in Airplane Mode as it is, and off Wi-Fi
+        on mobile data (the question asked once) in Airplane Mode, asked for
+        (S27)."""
+        off = self.mobile_data(jit=True)
+        if off and not jit.ddi_kept():
+            self.ddi_download()
+        s = self.jit_session()
         with self.lock:
             if self.i["setup"]["devmode"] is False:
                 raise TaskError(DEVMODE_OFF)
         self.step("Checking the developer disk image")
-        if not jit.ddi_installed(s):
-            size = jit.ddi_download_size(store.client())
-            if size > 0:
-                message = ("The first time, JIT needs Apple's developer disk image: about %d MB is downloaded once."
-                           % ((size + 999999) // 1000000))
-                if self.ask("choice", "Developer disk image", message, ["Download", "Cancel"]) != "Download":
-                    raise TaskError("Cancelled: nothing was downloaded.")
-        if jit.ensure_ddi(s, store.client(), self.step):
-            # The debugger service appears with the image: ask RSD again.
-            self._drop_session()
-            s = self.device()
-        return s
+        if jit.ddi_installed(s):
+            return s
+        if self.ddi_download():
+            s = self.jit_session()      # Airplane Mode went off for the files: on again for the device
+        self.ddi_install(s)
+        # The debugger service appears with the image: ask RSD again.
+        self._drop_session()
+        return self.jit_session()
+
+    def jit_session(self):
+        """The device for JIT: after Airplane Mode asked for (a task that went
+        on off Wi-Fi), else as it is, on Wi-Fi or in Airplane Mode."""
+        return self.airplane() if self.on_mobile_data else self.device(airplane=True)
+
+    def ddi_download(self):
+        """The disk image's files the first time, asked for (their size).
+        Whether Airplane Mode went off for them (the device's session with it)."""
+        if jit.ddi_kept():
+            return False
+        went = self.online(need=True)
+        size = jit.ddi_download_size(store.client())
+        if size <= 0:
+            return went
+        message = ("The first time, JIT needs Apple's developer disk image: about %d MB is downloaded once."
+                   % ((size + 999999) // 1000000))
+        if self.ask("choice", "Developer disk image", message, ["Download", "Cancel"]) != "Download":
+            raise Cancelled("Cancelled: nothing was downloaded.")
+        jit.ddi_files(store.client(), self.step)
+        return went
+
+    def ddi_install(self, s):
+        """The disk image installed on the device's session `s`: with the
+        ticket kept from Apple's last signing when it is for this nonce, this
+        device and this image (the device may take it after a restart, with
+        no Apple), else with a new one from Apple; off Wi-Fi that is Airplane
+        Mode off for Apple and on again for the device."""
+        identity, payloads = jit.ddi_files(store.client(), lambda m: None)
+        self.step("Reading what Apple signs for this device")
+        chip, nonce = jit.ddi_nonce(s, identity)
+        kept = jit.kept_ticket(identity, chip, nonce)
+        if kept is not None:
+            self.step("Installing the developer disk image")
+            try:
+                jit.ddi_install(s, identity, payloads, kept[0])
+                log("jit: disk image installed with the ticket kept since %s, no Apple" % kept[1])
+                return
+            except jit.JitError as e:
+                log("jit: the device refused the kept ticket (%s): Apple signs again" % e)
+                jit.forget_ticket()
+        if netinfo.wifi_joined() is False:
+            self.online(need=True)
+        self.step("Asking Apple to sign the disk image for this device")
+        ticket = jit.cryptex_ticket(store.client(), identity, chip, nonce)
+        if netinfo.wifi_joined() is False:
+            s = self.airplane()
+        self.step("Installing the developer disk image")
+        jit.ddi_install(s, identity, payloads, ticket)
+        jit.keep_ticket(identity, chip, nonce, ticket)
 
     def delete_app(self, bundle_id):
         s = self.device()
@@ -1658,6 +2621,35 @@ class App:
         until = time.strftime("%d %b %Y", time.localtime(ent.json()["expires"] or time.time()))
         return "%s signs your apps until %s." % (ent.team_name, until)
 
+    def certificate_file(self, kind, data_base64):
+        """A file picked for a certificate, checked as it is picked (E10)."""
+        try:
+            enterprise.checked_file(kind, base64.b64decode(data_base64, validate=True))
+        except ValueError:
+            raise TaskError("The file was not received whole.")
+        except enterprise.EnterpriseError as e:
+            raise TaskError(str(e))
+
+    def extension_profile(self, serial, profile_base64="", remove=""):
+        """Options › Certificates › a certificate's Extension profiles
+        (feature 12): one added (or the one for `remove` taken away)."""
+        with self.lock:
+            udid = self.i["setup"]["udid"]
+        try:
+            if remove:
+                enterprise.remove_extension_profile(serial, remove)
+                done = "removed"
+            else:
+                done = enterprise.add_extension_profile(serial, base64.b64decode(profile_base64, validate=True),
+                                                        udid).app_id
+        except ValueError:
+            raise TaskError("The file was not received whole.")
+        except enterprise.EnterpriseError as e:
+            raise TaskError(str(e))
+        with self.lock:
+            self.i["setup"]["enterprise"] = [e.json() for e in enterprise.load_all()]
+        return done
+
     def stop_enterprise(self, serial):
         """Forgets one certificate; the apps it signed stay until its profile
         expires (or are signed again by the Apple ID at a refresh)."""
@@ -1674,6 +2666,7 @@ class App:
                 pass
         with self.apple_lock:
             self.apple_pair = None
+        self.cert_kept = None
         with self.lock:
             self.i["setup"].update(signed_in=False, email="", name="")
 
@@ -1851,13 +2844,21 @@ def replacing(entry, reuse):
     return install.Reuse()
 
 
-def label_app_ids(ids, apps, entries):
+def label_app_ids(ids, apps, entries, team=""):
     """What My Apps says about each App ID. An app installed under the App ID
     of another (a reused one) is named as the App ID, "used by" the app; its
     extensions' App IDs, made under that App ID, are named as the app,
     "created under" the App ID. A free App ID under another says which."""
+    def holds(b, i):
+        """App `b` holds App ID `i` when it is it or lies under it: an App Store app com.x.y does not hold
+        BariStore's own App ID com.x.y.TEAM, nor one under it (issue 63)."""
+        if i == b:
+            return True
+        rest = i[len(b) + 1:]
+        return i.startswith(b + ".") and not (team and (rest == team or rest.startswith(team + ".")))
+
     def holder(i):
-        matches = [(b, n) for b, n in apps if i == b or i.startswith(b + ".")]
+        matches = [(b, n) for b, n in apps if holds(b, i)]
         return max(matches, key=lambda m: len(m[0])) if matches else None
 
     def app_id_name(i):
@@ -1944,10 +2945,16 @@ def prune_files():
     install sheet may be open for one, or a failed install be tried again. A
     signed IPA left by a task that stopped goes too. Run while no task is."""
     from . import icons
+    signed = install.signed_path()
     try:
-        os.remove(install.signed_path())
+        held_ones = [n for n in os.listdir(os.path.dirname(signed)) if n.startswith("signed-") and n.endswith(".ipa")]
     except OSError:
-        pass
+        held_ones = []
+    for path in [signed] + [os.path.join(os.path.dirname(signed), n) for n in held_ones]:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     entries = install.installed()
     keep = {e.ipa_path for e in entries}
     keep |= {os.path.join(icons.custom_dir(), n) for e in entries for n in (e.options.icon, e.custom_icon) if n}

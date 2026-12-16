@@ -60,7 +60,7 @@ class Searching(OpenError):
 
 class NotPaired(OpenError):
     def __str__(self):
-        return "this device no longer accepts BariStore's pairing; pair again"
+        return "This device no longer accepts BariStore's pairing. Pair it again in Options › Pairing."
 
 
 def host_uuid():
@@ -196,7 +196,7 @@ def looped(wait):
     return got.get("TCP", False)
 
 
-def route(airplane=False):
+def route(airplane=False, force=False):
     """None when Wi-Fi and a loopback VPN are there, else which one is
     missing (NO_WIFI, NO_VPN). The loopback comes back on mobile data too,
     so Wi-Fi is asked first (`ifconfig`: netinfo.wifi_joined), and at once:
@@ -204,11 +204,13 @@ def route(airplane=False):
     only network (1.4.0-alpha.1 tried it there; the owner had it taken out,
     a Shortcut's answer must come at once). With `airplane` (JIT), Airplane
     Mode will do as well, as StikDebug says ("Wi-Fi or Airplane Mode"): no
-    Wi-Fi address and no mobile data either."""
+    Wi-Fi address and no mobile data either. `force`: the user said Airplane
+    Mode is on (its Check), the interfaces are not believed: only the
+    loopback VPN is asked."""
     if override_endpoint():
         return None
-    if netinfo.wifi_joined() is False and not (airplane and netinfo.cellular_up() is False):
-        log("device: not on Wi-Fi (no en interface has an IPv4 address)%s" % (", and mobile data is on" if airplane else ""))
+    if not force and netinfo.wifi_joined() is False and not (airplane and netinfo.cellular_up() is False):
+        _once("wifi", "device: not on Wi-Fi (no en interface has an IPv4 address)%s" % (", and mobile data is on" if airplane else ""))
         return NO_WIFI_JIT if airplane else NO_WIFI
     # Asked again for VPN_WAIT seconds: back in the foreground the first try
     # can go nowhere while the VPN comes back (the owner's log, 1.1.0), and a
@@ -216,10 +218,22 @@ def route(airplane=False):
     end = time.monotonic() + VPN_WAIT
     while not looped(0.6):
         if time.monotonic() >= end:
-            log("device: nothing came back from %s in %d s" % (LOOPBACK, VPN_WAIT))
+            _once("vpn", "device: nothing came back from %s in %d s" % (LOOPBACK, VPN_WAIT))
             return NO_VPN
         time.sleep(0.3)
+    _said.clear()
     return None
+
+
+_said = set()
+
+
+def _once(key, line):
+    """A line that comes with every try while nothing changes, logged the first time and again only after the
+    loopback answered in between."""
+    if key not in _said:
+        _said.add(key)
+        log(line)
 
 
 ANSWERED, CLOSED, SILENT = "answered", "closed", "silent"
@@ -676,7 +690,7 @@ class Session:
         for name in names:
             if name in self.services:
                 return self.services[name]
-        raise OpenError("the device does not offer %s (Developer Mode off?)" % names[0])
+        raise OpenError("The device does not offer %s: is Developer Mode on?" % names[0])
 
     def connect(self, names):
         try:

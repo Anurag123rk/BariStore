@@ -15,6 +15,7 @@ own Python 3.13. Pairing in detail: [pairing.md](pairing.md); the Shortcuts: [sh
 - [Installing an app](#installing-an-app)
 - [Refreshing](#refreshing)
 - [Sources, updates and other apps](#sources-updates-and-other-apps)
+- [Links](#links)
 - [JIT](#jit)
 - [Where things are kept](#where-things-are-kept)
 - [Safe by design](#safe-by-design)
@@ -77,7 +78,9 @@ access while a-Shell is in front; refused, the terminal says where to allow it.
 with a random key, shown in a-Shell's own web view (`internalbrowser`). The page asks for the store's state about
 once a second and sends what you tap as actions. Long work runs as the one task at a time, on a thread of its own;
 the page shows its steps in a square in the middle and asks its questions (a code, a choice) in alerts, and keeps
-answering meanwhile.
+answering meanwhile. Every task has **Cancel**: the task stops at its next step, and what it already did stays
+(an app that was being installed when Cancel came is installed to the end, as a half-sent install would be
+worse).
 
 - **Quit:** Options › Quit BariStore, or `quit` typed in its window (the terminal button at the top left of
   a-Shell's browser goes back to it); `log` prints the log. An empty line does nothing: a Shortcut can send one
@@ -92,12 +95,33 @@ answering meanwhile.
   (`launcher.py`): the page says "Updated to …" and reloads. If the new build cannot start, the log says why;
   typing `baristore` starts it.
 - **Its look** is iOS's own: grouped lists, large titles, a tab bar that floats on a tab's home (a sidebar on an
-  iPad), pages that slide in. Back, or a swipe from the left, goes back one page, down to the tab's home and no
-  further; a page left is not opened again by a swipe the other way; a tab tapped opens at its home. Nothing is
-  blurred (WebKit draws a blur again at every frame). A press sinks what is tapped; the tab bar's lens can be held
-  and slid to another tab. Options › Appearance › Black background puts dark mode on pure black (OLED). The logo
-  is a PNG (`logo.png`, 512 px, made from `logo.svg`); `icon.png` is the same without its rounded corners, for
-  the Home Screen Shortcut's icon.
+  iPad), pages that slide in. A tab tapped opens at its home. Nothing is blurred (WebKit draws a blur again at
+  every frame). A press sinks what is tapped; the tab bar's lens can be held and slid to another tab. Options ›
+  Appearance › Black background puts dark mode on pure black (OLED). The logo is a PNG (`logo.png`, 512 px, made
+  from `logo.svg`); `icon.png` is the same without its rounded corners, for the Home Screen Shortcut's icon.
+- **Swipes.** On a page, a swipe toward the back from anywhere, the screen's edges too, goes back one page,
+  however the page was opened (a tap, a link, a Shortcut), with the page under it drawn from the first frame
+  (each page is a layer of its own, kept with its scroll). A finger a little off, up or down, does not move it.
+  At a tab's home only the screen's left edge does something: WebKit's own swipe brings the exit screen ("Are
+  you sure you want to quit BariStore?"), whose picture is made each time the page comes, so it is never white.
+  On it, a red half-circle, Quit, at the screen's left edge (swipe to the right, or tap): BariStore quits and
+  a-Shell's terminal comes back; a green one, Go back, at the right edge (swipe to the left from anywhere, the edge
+  too, or tap): the store. Nothing moves while an alert, a
+  menu, a question or a task's square is open. BariStore's Python runs inside a-Shell's process, so `bridge.py`
+  reaches the web view that shows the page through the Objective-C runtime (ctypes, on the main thread): it hides
+  a-Shell's browser bar, clears a-Shell's history before the page (the exit screen is then the first entry, whose
+  edge swipe a-Shell takes to its terminal), turns WebKit's swipes off on a page and on the exit screen (where the
+  edges are the page's, but the exit screen's left one, a-Shell's) and back on at a tab's home, and puts all of it
+  back when BariStore quits. What the page keeps for the session belongs to its run: BariStore started again
+  opens at Featured, never at an exit screen left from the run before.
+- **Coming back is the same every time** (the one protection against a white page): a-Shell loads the page again
+  each time it comes in front. The page paints its background first, then draws what it kept for the session
+  (the tab, its pages, where each was scrolled, BariStore's last state and catalog) before it asks BariStore for
+  anything; the store makes its listener again at once after a stop, and loads a page that asks nothing within
+  1.5 s again.
+- **Help** (Options › Help): a report opens on GitHub with the log. The log (Log page, `baristore log`, report) leaves out
+  passwords, tokens, keys, the Apple ID, names, team, device's name and UDID, certificates, emails, URL queries and home paths; before it goes the page says "Logs are being sent" (Continue or Cancel),
+  and with Send logs off it says the logs are off and offers to turn them on.
 
 ## Behind other apps: Picture in Picture
 
@@ -134,8 +158,17 @@ packet. Clash, which BariStore used before, took its loopback out on 2026-12-11.
 Before each connection BariStore checks both: Wi-Fi from `ifconfig` (an `en` interface with an IPv4 address: usually
 en0, on some devices en2; a-Shell can run it at any time, so joining Wi-Fi later needs no restart), then, at once,
 a datagram from a port of its own to that same port at `10.7.0.1` and a TCP connection to `10.7.0.1` on the port
-of a listener of its own: either comes back only through a loopback VPN. On mobile data the VPN answers but the
-device's services do not: installing and refreshing need Wi-Fi.
+of a listener of its own: either comes back only through a loopback VPN.
+
+**Off Wi-Fi.** On mobile data the VPN answers but the device takes no new connection; in Airplane Mode it does,
+and Apple cannot be reached. A task started on the page asks once: **No Wi-Fi**, join Wi-Fi or **Continue on
+mobile data** (Try again looks for Wi-Fi again). Then BariStore does everything with Apple and the downloads on
+mobile data (several apps are all signed first), asks you to **turn on Airplane Mode** for the step on the device
+(the loopback VPN still carries it there), waits for it (or for **Check**, if it is not noticed), installs, and
+says Airplane Mode can go off. A step that needs the internet again in Airplane Mode (a follow-up such as giving
+LiveContainer its certificate, when Apple must be asked) asks you to **turn off Airplane Mode** first. JIT in
+Airplane Mode asks nothing: the device is reached as it is. Pairing, the Shortcuts and BariStore's own checks ask
+for Wi-Fi (pairing cannot work without it: § Pairing).
 
 ## Pairing
 
@@ -184,17 +217,24 @@ A session stays open while BariStore runs and is checked before it is used again
   Apple ID, export the certificate there and import it here (Options › Apple ID › Certificates). **Export to
   BariStore on another device** makes it a `.bscert`, the same file: sent by AirDrop, a `.p12` opens in Settings as
   a profile to install, a `.bscert` stays in Files.
-- **A certificate instead** (setup's last link): a .p12 and its .mobileprovision, an enterprise one or another.
+- **A certificate instead** (setup's last link, Options › Certificates, or a link): a .p12 and its
+  .mobileprovision, an enterprise one or another.
   BariStore checks they belong together, are not expired and cover this device, then signs every app with that
   profile and its entitlements, asking Apple nothing (`enterprise.py`). Apps keep BariStore's identifiers (under its prefix for a
   `TEAM.prefix.*` profile); a profile for a single App ID signs every app and its extensions with that App ID, as
   Feather does. Apps last as long as the profile; Refresh all only signs again apps that an Apple ID's
   certificate signed before: they are installed anew beside their old copy, which you delete.
+  - **Keep the original identifier (for notifications)**, on at first: an app a certificate signs keeps its own
+    identifier, so its push notifications come. iOS lets no copy of it in beside its App Store copy; when that is
+    on the device, the install says so and offers **Install beside it** (under BariStore's identifier).
+  - **Extension profiles:** a certificate's page takes more profiles of the same team; an extension whose App ID
+    one of them is for is signed with it, the others with the certificate's own profile.
 
 ## Installing an app
 
-1. **The IPA:** downloaded from its source, or added from Files (the page sends it; BariStore writes it as it
-   comes), and kept in `~/Documents/.baristore/ipas`.
+1. **The IPA:** downloaded from its source, added from Files (the page sends it; BariStore writes it as it
+   comes) or from an https:// link (downloaded first and shown before anything is installed), and kept in
+   `~/Documents/.baristore/ipas`. A download is whole by its length, its published SHA-256 and the end of its zip.
 2. **Apple, once per task:** the certificate, the device registration, the team's App IDs and the device's apps,
    asked at the same time.
 3. **Reading:** the IPA stays in its file; BariStore reads its zip directory and each file of `Payload/` once (the
@@ -220,8 +260,14 @@ A free Apple ID's profiles last 7 days. **Refresh all** (My Apps, `baristore ref
 - An app signed with the certificate BariStore still has only needs new profiles: Apple makes them and misagent
   installs them. Nothing is downloaded, signed or sent, and it takes seconds.
 - An app whose App ID expired, or that is signed with another certificate, is signed and installed again over
-  itself from the kept IPA (downloaded again if it was cleared). Its data stays.
+  itself from the kept IPA. Its data stays. A refresh never changes an app's version: an IPA that was cleared is
+  downloaded again only when its source still lists the version installed, and the download is checked against
+  the version and build the app was signed from (an address whose file changed, as a nightly's does, gives
+  another version). When the version is gone, the app is left as it is and the answer says to update it.
 - Apps deleted on the device are forgotten.
+- The answer is one line, in the page's language, as a Shortcut shows it: "3 apps refreshed, valid for 6 days.
+  Not refreshed: X (why)." Apps signed with a certificate need no refresh (they last as long as its profile) and
+  are counted apart.
 
 ## Sources, updates and other apps
 
@@ -229,7 +275,13 @@ A free Apple ID's profiles last 7 days. **Refresh all** (My Apps, `baristore ref
   branch's `apps.json`, made again every hour by GitHub Actions from the projects' GitHub releases, so the store
   never asks GitHub's API) has LiveContainer and its copies, SideStore, AltStore, the apps without a source of
   their own, and BariStore's news. Icons and screenshots are made small (Pillow) and kept.
-- **Updates** compare each installed app with its source and its track.
+- **Featured › Sources:** add one (it is read first: one that does not answer or is no AltSource is not added),
+  import up to 500 at once (pasted, or a TXT or JSON file; each read first), export them as a list, drag them into
+  your order, swipe one to turn it off (kept, not read, its apps hidden) or remove it,
+  and add the suggested ones again. When a-Shell cannot reach the internet at all, Sources and Featured say so
+  once, instead of an error under every source.
+- **Updates** compare each installed app with its source and its track: only a newer version is an update. The
+  first row is BariStore itself when a newer build is out.
 - **The update's own check** compares resolved paths: on iOS `/var` is a link to `/private/var`, and 1.2.4-alpha.1
   and alpha.2 refused to update themselves because the command and `$HOME` spelt the same folder each their way.
 - **BariStore updates itself** from main: it reads the version in `baristore/__init__.py`, downloads the
@@ -248,10 +300,36 @@ A free Apple ID's profiles last 7 days. **Refresh all** (My Apps, `baristore ref
   yet); an IPA you added is served to LiveContainer from BariStore's port, at an address made for that one file,
   while the Picture in Picture keeps a-Shell running.
 
+## Links
+
+A link opens something in BariStore from Safari, Notes or a message. The website's [link page](links.html) makes
+them; the form is
+
+```
+{ashell|ashellmini|ashellplus}://baristore%20open%20<kind>%20<part>[%20<part>]
+{ashell|ashellmini|ashellplus}://baristore%20open%20<kind>.<base64url>[.<base64url>]
+```
+
+with the kinds `source` (an AltSource's address), `app` (an app's identifier, in any of your sources),
+`sourceapp` (both), `ipa` (an IPA's address) and `certificate` (a .p12's address and its profile's). Addresses are
+https:// only. a-Shell runs the link as the command `baristore open …` (`links.py`): with no store running, the
+store opens on it; with one running, the command hands the link over and ends. Nothing is added or installed
+from a link without a question that names it. When several apps share the link's identifier (LiveContainer and
+LiveContainer + SideStore, Nuvio and Nuvio Enhanced) or several sources list it, the question names each app with
+its source, and the one tapped opens.
+
+On an iPhone a-Shell runs a link's command only after the command running in that window (BariStore itself).
+While BariStore runs, the bridge takes the link from a-Shell's own handler (put back as BariStore quits), so the
+link opens at once and no command is queued; without the bridge it opens once BariStore is quit. On an iPad a link opens a new window: the store brings its own window in front, shows the link there and
+closes the new one. The `test` branch alone has a page of test links, `docs/dev/links.html`.
+
 ## JIT
 
 1. The Developer Disk Image is installed as a cryptex (iOS 26.4 and later): downloaded once, personalised for the
-   device by Apple's signing server, installed by cryptexd.
+   device by Apple's signing server (its nonce), installed by cryptexd. iOS forgets it at each restart. BariStore
+   keeps Apple's ticket with the nonce, the device and the image it was made for, and installs the image again
+   with it while they are the same, with no Apple (untested on device: whether the nonce stays across restarts;
+   the log says which). Else Apple signs it anew: off Wi-Fi that is Airplane Mode off for Apple and on again.
 2. CoreDevice's app service launches the app.
 3. debugserver attaches. Without TXM (before iOS 26, and older devices on iOS 26) that is all JIT needs: it
    detaches at once and the app makes its pages itself. With TXM the app asks the debugger for every region of
@@ -305,7 +383,7 @@ over the pairing made by the earlier a-Shell pairing tool (`~/Documents/BariStor
 - **Your password never leaves your device** and is never saved: Apple's sign-in turns it into a one-time proof on
   the device.
 - **There is no BariStore server.** No accounts, no analytics. BariStore talks only to Apple, an anisette server,
-  GitHub (its own updates and its picks) and the sources you add.
+  GitHub (its own updates and its source) and the sources you add.
 - **The anisette server never sees your Apple ID.** Options › Anisette server lets you pick one or add your own.
 - **Your keys stay with you.** The pairing record, session and signing key never leave the device; secrets are
   written readable by this app only, whole or not at all.
