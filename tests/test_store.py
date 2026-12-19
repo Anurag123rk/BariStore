@@ -1561,6 +1561,49 @@ class MobileData(NetCase):
         self.run_task(lambda app: seen.append(app.on_mobile_data) or "Done.", {"action": "install"})
         self.assertEqual(seen[-1], None)
 
+    def test_a_command_with_mobiledata_runs_the_shortcuts(self):
+        # `baristore refresh --mobiledata`: no question; the Shortcuts turn Airplane Mode on, then off at the end.
+        from baristore import ashell
+        a, opened, calls = self.app, [], []
+        saved = ashell.open_url
+        self.addCleanup(lambda: setattr(ashell, "open_url", saved))
+
+        def open_url(url, hidden_at=lambda: 0.0):
+            opened.append(url)
+            if url.endswith("On"):
+                self.net["cellular"] = False        # the Shortcut turned Airplane Mode on
+            return True
+        ashell.open_url = open_url
+        a.device = lambda wait=True, airplane=False, force=False: calls.append(airplane) or "session"
+
+        def refresh(app):
+            app.mobile_command = app_mod.AIRPLANE_SHORTCUTS
+            self.assertTrue(app.mobile_data())
+            self.assertEqual(app.airplane(), "session")
+            return "1 app refreshed."
+        task = self.run_task(refresh, None)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(opened, ["shortcuts://run-shortcut?name=BariStore%20Airplane%20On",
+                                  "shortcuts://run-shortcut?name=BariStore%20Airplane%20Off"])
+        self.assertEqual((task["step"], calls), ("1 app refreshed.", [True]))
+        # --manual: no Shortcut, the user turns it on (the wait), and the end says to turn it off.
+        a.dismiss_task()
+        opened.clear()
+        self.net["cellular"] = True
+
+        def manual(app):
+            app.mobile_command = ("", "")
+            self.assertTrue(app.mobile_data())
+            threading.Timer(0.2, lambda: self.net.update(cellular=False)).start()
+            return app.airplane() and "1 app refreshed."
+        task = self.run_task(manual, None)
+        self.assertEqual((opened, task["step"]), ([], "1 app refreshed. You can turn off Airplane Mode now."))
+        # The next task, a command's without it, asks for Wi-Fi again.
+        a.dismiss_task()
+        seen = []
+        self.run_task(lambda app: seen.append(app.mobile_data()) or "Done.", None)
+        self.assertEqual(seen, [False])
+
     def test_airplane_mode_then_the_device(self):
         a, calls = self.app, []
         a.device = lambda wait=True, airplane=False, force=False: calls.append((airplane, force)) or "session"

@@ -1023,6 +1023,30 @@ class Web(unittest.TestCase):
         finally:
             app_mod.App.refresh_all = saved
 
+    def test_refresh_mobiledata_options(self):
+        from baristore import main
+        self.assertIsNone(main.refresh_mobile([]))
+        self.assertEqual(main.refresh_mobile(["--mobiledata"]), app_mod.AIRPLANE_SHORTCUTS)
+        self.assertEqual(main.refresh_mobile(["--mobiledata", "--manual"]), ("", ""))
+        for wrong in (["--wifi"], ["--manual"], ["--mobiledata", "x"], ["--mobiledata", "--manual", "x"]):
+            self.assertIs(main.refresh_mobile(wrong), False)
+        # The running store takes it with the command's request.
+        seen, saved = [], app_mod.App.refresh_all
+        app_mod.App.refresh_all = lambda a, mobile=None: seen.append(mobile) or "Done."
+        try:
+            for body, want in (({"action": "refresh_all", "command": True, "mobiledata": ["A", "B"]}, ("A", "B")),
+                               ({"action": "refresh_all", "mobiledata": ["A", "B"]}, None),
+                               ({"action": "refresh_all", "command": True, "mobiledata": "A"}, None)):
+                self.request("POST", "/%s/api/action" % KEY, json.dumps(body).encode())
+                for _ in range(500):
+                    if (self.app.snapshot()["task"] or {}).get("done"):
+                        break
+                    time.sleep(0.01)
+                self.app.dismiss_task()
+                self.assertEqual(seen[-1], want)
+        finally:
+            app_mod.App.refresh_all = saved
+
     def test_progress_for_execute_long_command(self):
         # owner, 1.4.1: Execute Long Command took too long as well; iOS may end one that reports no progress.
         import contextlib

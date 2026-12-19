@@ -719,7 +719,11 @@ def action(app, r, web):
             bid = _s(r, "bundle_id")
             return started("Refreshing %s" % _s(r, "name"), lambda a: a.refresh_app(bid))
         if name == "refresh_all":
-            return started("Refreshing all apps", lambda a: a.refresh_all())
+            # `baristore refresh --mobiledata` (a command's): its two Shortcuts' names.
+            mobile = r.get("mobiledata") if r.get("command") is True else None
+            mobile = tuple(mobile) if isinstance(mobile, list) and len(mobile) == 2 and \
+                all(isinstance(n, str) for n in mobile) else None
+            return started("Refreshing all apps", lambda a: a.refresh_all(mobile) if mobile else a.refresh_all())
         if name == "delete":
             bid = _s(r, "bundle_id")
             return started("Deleting %s" % _s(r, "name"), lambda a: a.delete_app(bid))

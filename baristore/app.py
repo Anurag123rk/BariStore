@@ -31,6 +31,8 @@ PAIR_WIFI = "Pairing needs Wi-Fi. Join Wi-Fi and try again."
 MOBILE_KEPT = 600       # seconds the answer "Continue on mobile data" is kept after its task, for a follow-up
 WAIT_POLL = 1.0         # seconds between looks at the network in a wait
 VPN_BACK = 15           # seconds the loopback VPN is waited for silently after Airplane Mode changes
+# `baristore refresh --mobiledata`: the Shortcuts BariStore runs to turn Airplane Mode on and off for its waits.
+AIRPLANE_SHORTCUTS = ("BariStore Airplane On", "BariStore Airplane Off")
 SAFARI_WAIT = 15        # seconds the browser has to ask for a Home Screen profile (home.py); a-Shell is held no longer
 SAFARI_AGAIN = 3        # seconds it is still served once sent (the browser may ask twice), a-Shell held as long
 # A refresh never changes an app's version (issue 56, the owner's S23).
@@ -261,6 +263,9 @@ class App:
         self.uncancellable = False      # iOS installs what it was sent: Cancel waits for it (check_cancel)
         self.on_mobile_data = None      # the task's answer to No Wi-Fi (mobile_data); None: not asked
         self.mobile_until = 0.0         # until when (monotonic) a follow-up takes that answer as given
+        # `baristore refresh --mobiledata`: (Shortcut that turns Airplane Mode on, one that turns it off; "" for
+        # none: the user does it) for the task that runs; None: a command's task asks for Wi-Fi.
+        self.mobile_command = None
         self.checked = threading.Event()        # the page's Check: a wait the user acts on looks at once
         self.cert_kept = None           # (team id, certificate) Apple gave this run, which an install verified
         self.read_once = threading.Event()      # the sources were read since the start (a link's app waits: E5)
@@ -416,6 +421,7 @@ class App:
                     asked = retry if isinstance(retry, dict) else {}
                     self.task_request = dict(asked)     # what a follow-up sends again (offer_beside); not shown
                     self.on_mobile_data = True if remembered else None
+                    self.mobile_command = None      # set by the job itself (refresh_all, --mobiledata)
                     self.checked.clear()
                     self.i["task"] = {"title": title, "step": "", "progress": None, "error": "", "done": False,
                                       "retry": None, "next": None, "action": _text(asked.get("action")),
@@ -441,7 +447,8 @@ class App:
                 hold = hold if hold and hold.at > started else None
                 if self.on_mobile_data:
                     self.mobile_until = time.monotonic() + MOBILE_KEPT
-                if self.on_mobile_data and netinfo.wifi_joined() is False and netinfo.cellular_up() is False:
+                if self.on_mobile_data and netinfo.wifi_joined() is False and netinfo.cellular_up() is False \
+                        and not self.run_shortcut("airplane_off"):
                     if error is None:
                         result = ("%s %s" % (result or "", AIRPLANE_OFF)).strip()
                     else:
@@ -576,6 +583,13 @@ class App:
         checks ask for Wi-Fi; pairing too (it does not come here)."""
         if self.on_mobile_data is not None:
             return self.on_mobile_data
+        if self.mobile_command is not None:
+            # `baristore refresh --mobiledata`: the answer was given with the command.
+            if netinfo.wifi_joined() is False:
+                log("network: off Wi-Fi: --mobiledata: the task goes on on mobile data, the device in Airplane Mode")
+                self.on_mobile_data = True
+                return True
+            return False
         if not self.page_task(self.task_request):
             return False
         options = ["Continue on mobile data", "Try again", "Cancel"]
@@ -599,6 +613,8 @@ class App:
         heard."""
         self.step(step)
         self.checked.clear()        # a Check tapped twice before is not this wait's
+        if not ready():
+            self.run_shortcut(kind)
         with self.lock:
             t = self._task()
             t["wait"], t["note"] = kind, note
@@ -618,6 +634,23 @@ class App:
                 if t:
                     t["wait"], t["note"] = "", ""
 
+    def run_shortcut(self, kind):
+        """`baristore refresh --mobiledata`: the Shortcut that turns Airplane
+        Mode on (`kind` airplane_on) or off (airplane_off) for the wait the
+        task is in, run by its URL (a-Shell's `openurl`: in a-Shell itself, not
+        in its extension, where the user turns it on or off). It ends by
+        opening a-Shell again, where the wait sees the change. Whether it was
+        opened."""
+        names = self.mobile_command
+        name = names[("airplane_on", "airplane_off").index(kind)] if names and kind in ("airplane_on", "airplane_off") \
+            else ""
+        if not name:
+            return False
+        url = "shortcuts://run-shortcut?name=" + urllib.parse.quote(name, safe="")
+        opened = ashell.open_url(url, lambda: self.hidden_at)
+        log("network: --mobiledata: the Shortcut %s %s" % (name, "opened" if opened else "did not open"))
+        return opened
+
     def wait_check(self):
         """The page's Check: the wait the task is in looks at once."""
         self.checked.set()
@@ -628,7 +661,7 @@ class App:
         off, asked for and waited for, the device's session dropped (it does
         not last it). Whether it was."""
         if not (self.on_mobile_data or need) or threading.current_thread().name != "task" or \
-                not self.page_task(self.task_request):
+                not (self.page_task(self.task_request) or self.mobile_command is not None):
             return False
         if netinfo.wifi_joined() is not False or netinfo.cellular_up() is not False:
             return False
@@ -1730,7 +1763,10 @@ class App:
             raise TaskError("BariStore did not install this app.")
         return self.refresh([e])
 
-    def refresh_all(self):
+    def refresh_all(self, mobile=None):
+        """`mobile`: `baristore refresh --mobiledata`'s Shortcuts (mobile_command): off Wi-Fi it goes on on
+        mobile data, as the page's Continue on mobile data does (S27)."""
+        self.mobile_command = mobile
         entries = install.installed()
         if not entries:
             return "No apps to refresh."

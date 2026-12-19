@@ -2,6 +2,8 @@
 
     baristore                 open the store
     baristore refresh         refresh apps
+    baristore refresh --mobiledata [--manual]
+                              refresh off Wi-Fi, on mobile data
     baristore openjit APP     open an app with JIT (its identifier)
     baristore openjit lc APP  open an app inside LiveContainer with JIT
     baristore update          update BariStore
@@ -40,6 +42,14 @@ USAGE = """baristore           open the store
 baristore open …    a BariStore link's
                     command (links.html)
 baristore refresh   refresh apps
+baristore refresh --mobiledata
+                    refresh on mobile
+                    data, Airplane Mode
+                    turned on and off
+                    by the Shortcuts
+                    BariStore Airplane
+                    On and Off
+                    (--manual: by you)
 baristore openjit APP [script]
                     open an app with JIT
 baristore openjit lc APP [script]
@@ -260,7 +270,8 @@ def main(argv, restarted=False, kept=None):
             return serve(Running.load(), True, kept)
         return open_link(argv[1:], Running.load(), kept)
     if command not in (None, "refresh", "update", "openjit") or (command == "openjit" and len(argv) < 2) \
-            or (command == "openjit" and argv[1] == "lc" and len(argv) < 3):
+            or (command == "openjit" and argv[1] == "lc" and len(argv) < 3) \
+            or (command == "refresh" and refresh_mobile(argv[1:]) is False):
         say(USAGE)
         return 0
     running = Running.load()
@@ -269,7 +280,7 @@ def main(argv, restarted=False, kept=None):
         progress()
         there, busy = task_store(running)
         if command == "refresh":
-            return refresh(there, busy)
+            return refresh(there, busy, refresh_mobile(argv[1:]))
         if argv[1] == "lc":
             return open_jit_lc(argv[2], argv[3] if len(argv) > 3 else None, there, busy)
         return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there, busy)
@@ -452,7 +463,7 @@ def follow_there(r, request, failing):
     """A task of the running store (in front, or in this process): started
     there, its answer here; its page shows a question it asks. A store that
     stops answering (a-Shell left meanwhile) is waited for 20 s, not 85."""
-    # A command's task (a Shortcut's) asks for Wi-Fi, never for mobile data (S27).
+    # A command's task (a Shortcut's) asks for Wi-Fi, never for mobile data (S27), unless it says --mobiledata.
     if (r.ask("api/action", dict(request, command=True), timeout=8) or {}).get("ok") is not True:
         say(texts.sentences(failing, "BariStore did not answer."))
         return 1
@@ -476,20 +487,38 @@ def follow_there(r, request, failing):
             return 0 if ended(task, failing) else 1
 
 
-def refresh(there, busy):
+def refresh_mobile(args):
+    """`baristore refresh`'s options: None (none: Wi-Fi only), the Shortcuts
+    that turn Airplane Mode on and off (`--mobiledata`; with `--manual` none,
+    ""), or False (options it does not know)."""
+    from . import app
+    if not args:
+        return None
+    if args[0] != "--mobiledata" or args[1:] not in ([], ["--manual"]):
+        return False
+    return ("", "") if args[1:] else app.AIRPLANE_SHORTCUTS
+
+
+def refresh(there, busy, mobile=None):
     """`baristore refresh`: Refresh all, by the running store (`there`), else
     here without the page (the Refresh all Shortcut, docs/shortcut.md; in the
-    background too, where a-Shell gives the output to Shortcuts)."""
+    background too, where a-Shell gives the output to Shortcuts). `mobile`
+    (`--mobiledata`, refresh_mobile): off Wi-Fi it goes on on mobile data,
+    the device's part in Airplane Mode (S27), which the Shortcuts it names
+    turn on and off."""
     from . import app
     failing = app.ended("Refreshing all apps", False)
     if busy_there(busy, failing):
         return 1
     if there:
-        return follow_there(there, {"action": "refresh_all"}, failing)
-    log("baristore %s refreshing all apps, without the page" % VERSION)
+        request = {"action": "refresh_all"}
+        if mobile is not None:
+            request["mobiledata"] = list(mobile)
+        return follow_there(there, request, failing)
+    log("baristore %s refreshing all apps, without the page%s" % (VERSION, ", --mobiledata" if mobile else ""))
     held.start()
     store = app.App()
-    store.spawn("Refreshing all apps", None, lambda a: a.refresh_all())
+    store.spawn("Refreshing all apps", None, lambda a: a.refresh_all(mobile) if mobile else a.refresh_all())
     return follow_here(store, failing)
 
 

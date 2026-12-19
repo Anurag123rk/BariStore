@@ -60,6 +60,27 @@ again."). Apps signed with a certificate need no refresh and are counted apart.
 - When Apple asks something only you can answer (a certificate to revoke, an App ID to reuse), the refresh stops
   and says so. Open BariStore and tap **Refresh all** in My Apps.
 
+## Refresh all on mobile data
+
+`baristore refresh --mobiledata` refreshes off Wi-Fi, with no question: Apple and downloads go on mobile data, then
+the device's part in Airplane Mode (the device takes no new connection on mobile data), as the page's **Continue on
+mobile data** does. BariStore turns Airplane Mode on and off by running two Shortcuts you make once:
+
+- **BariStore Airplane On**: Set Airplane Mode **On**, Set VPN **Connect** (Clash Mi), Wait 3 seconds, Open App
+  **a-Shell mini** (or a-Shell).
+- **BariStore Airplane Off**: Set Airplane Mode **Off**.
+
+Then the Shortcut that refreshes:
+
+1. **Set Wi-Fi**: Off. **Set Airplane Mode**: Off. **Set VPN**: Connect, Clash Mi.
+2. **Execute Command** (a-Shell): `baristore refresh --mobiledata`, Open the app: **Yes**.
+
+a-Shell runs it in front: at the device's step it opens BariStore Airplane On, which brings a-Shell back, and the
+refresh goes on; at the end it opens BariStore Airplane Off. A Shortcut cannot run another one in the middle of
+Execute Long Command, whose command runs in a-Shell's extension: there it says "Turn on Airplane Mode." as its
+progress and waits for you to turn it on in Control Center; the answer says when it can go off.
+`baristore refresh --mobiledata --manual` never runs the Shortcuts. Untested on device.
+
 ## Refresh by itself
 
 Make the Refresh all Shortcut first. Then **Shortcuts › Automation › New Automation**:
