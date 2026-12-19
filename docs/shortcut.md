@@ -74,16 +74,18 @@ mobile data** does. BariStore turns Airplane Mode on and off by running two Shor
 Then the Shortcut that refreshes:
 
 1. **Set Airplane Mode**: Off. **Set VPN**: Connect, Clash Mi.
-2. **Execute Command** (a-Shell): `baristore refresh --mobiledata`, Open the app: **Yes**.
+2. **Open URLs**: `ashellmini://baristore%20refresh%20--mobiledata` (a-Shell: `ashell://…`).
 
-On Wi-Fi it refreshes as Refresh all does; off Wi-Fi on mobile data. Each Airplane Mode wait ends after 2 minutes
-(a Shortcut missing or named otherwise).
+Open URLs, not Execute Command: Execute Command with Open the app typed the command in a-Shell mini without running
+it (owner's device). a-Shell mini must have no command running first (type `quit` in the store, or swipe it away):
+a link's command waits behind it. On Wi-Fi it refreshes as Refresh all does; off Wi-Fi on mobile data. Each
+Airplane Mode wait ends after 2 minutes (a Shortcut missing or named otherwise).
 
 a-Shell runs it in front: at the device's step it opens BariStore Airplane On, which brings a-Shell back, and the
 refresh goes on; at the end it opens BariStore Airplane Off. A Shortcut cannot run another one in the middle of
 Execute Long Command, whose command runs in a-Shell's extension: there it says "Turn on Airplane Mode." as its
 progress and waits for you to turn it on in Control Center; the answer says when it can go off.
-`baristore refresh --mobiledata --manual` never runs the Shortcuts. Untested on device.
+`baristore refresh --mobiledata --manual` never runs the Shortcuts. Refreshed on device through Open URLs (owner).
 
 ## Refresh by itself
 

@@ -25,6 +25,50 @@ Install, refresh and update sideloaded apps with a free Apple ID.</p>
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/dark/news.jpg"><img src="docs/readme/news.jpg" width="24%" alt="News from your sources"></picture>
 </p>
 
+## This fork: refresh on mobile data
+
+This fork of [barismd/BariStore](https://github.com/barismd/BariStore) adds one command:
+
+```sh
+baristore refresh --mobiledata
+```
+
+Off Wi-Fi it refreshes on mobile data with no question, and runs two Shortcuts that turn Airplane Mode on (for the
+step on the device) and off (at the end). On Wi-Fi it refreshes as `baristore refresh` does. `baristore update`
+takes this fork, so an update of the original does not remove it.
+
+### Set up on a new iPhone
+
+1. **Apps:** get [a-Shell mini](https://apps.apple.com/app/id1543537943) and
+   [Clash Mi](https://apps.apple.com/app/id6744321968) from the App Store.
+2. **Loopback VPN:** in Clash Mi, **Add Profile Link**:
+   `https://barismd.github.io/BariStore/loopback.yaml`, choose it, connect.
+3. **Install this fork:** open a-Shell mini and paste:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/Anurag123rk/BariStore/main/docs/install.sh | sh
+   ```
+
+4. **Set up BariStore:** on Wi-Fi, type `baristore` and follow the store: pairing (allow Local Network), your
+   Apple ID, your apps. Then type `quit`.
+5. **Check:** `baristore --help` lists `refresh --mobiledata`.
+6. **Two helper Shortcuts** (Shortcuts app › +), named exactly so, capitals and spaces included:
+   - `BariStore Airplane On`: **Set Airplane Mode** On → **Set VPN** Connect, Clash Mi → **Wait** 3 seconds →
+     **Open App** a-Shell mini
+   - `BariStore Airplane Off`: **Set Airplane Mode** Off → **Open App** a-Shell mini
+7. **The refresh Shortcut** (name it as you like, e.g. Refresh BariStore):
+   1. **Set Airplane Mode** Off
+   2. **Set VPN** Connect, Clash Mi
+   3. **Open URLs**: `ashellmini://baristore%20refresh%20--mobiledata`
+8. **By itself (optional):** Shortcuts › Automation › + › Time of Day, Daily, **Run Immediately** › Run Shortcut:
+   Refresh BariStore.
+
+Before it runs, a-Shell mini must have no command running (not the store: type `quit`, or swipe a-Shell mini
+away), or the command waits behind it. The first time, iOS may ask to open a-Shell mini and Shortcuts: allow it.
+It answers in a-Shell mini, e.g. "1 app refreshed, valid for 7 days."; `baristore log` says more. If the helper
+Shortcuts misbehave, `baristore refresh --mobiledata --manual` waits for you to turn Airplane Mode on and off.
+In a-Shell (not mini) the link is `ashell://baristore%20refresh%20--mobiledata` and the helpers open a-Shell.
+
 ## Install
 
 On an iPhone or iPad with iOS 27 or newer:
@@ -61,6 +105,7 @@ Coming from Open Minis or rootshell? [Switching to a-Shell](docs/switching.md).
 |---|---|
 | `baristore` | Opens the store. |
 | `baristore refresh` | Refreshes all apps, without opening the store. |
+| `baristore refresh --mobiledata` | The same off Wi-Fi, on mobile data (this fork: [above](#this-fork-refresh-on-mobile-data)). |
 | `baristore openjit APP` | Opens an app with JIT (`APP`: its identifier, as My Apps shows it). |
 | `baristore openjit lc APP` | Opens an app inside LiveContainer with JIT (`APP`: its identifier, as My Apps › In LiveContainer shows it). |
 | `baristore update` | Updates BariStore. |
