@@ -996,5 +996,7 @@
  "Pairing could not start: no port is free.": "Le jumelage n’a pas pu démarrer : aucun port n’est libre.",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStore ne connaît pas l’autorité de certification Apple qui a émis le certificat.",
  "Optional, recommended": "Facultatif, recommandé",
- "Then Settings › Profile Downloaded › Install.": "Puis Réglages › Profil téléchargé › Installer."
+ "Then Settings › Profile Downloaded › Install.": "Puis Réglages › Profil téléchargé › Installer.",
+ "Not done in 2 minutes.": "Pas fait en 2 minutes.",
+ "Check the Shortcut {0}.": "Vérifiez le raccourci {0}."
 }

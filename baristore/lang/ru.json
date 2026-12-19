@@ -1038,5 +1038,7 @@
  "Pairing could not start: no port is free.": "Не удалось начать сопряжение: нет свободного порта.",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStore не знает центр сертификации Apple, выдавший сертификат.",
  "Optional, recommended": "Необязательно, но рекомендуется",
- "Then Settings › Profile Downloaded › Install.": "Затем Настройки › «Профиль загружен» › «Установить»."
+ "Then Settings › Profile Downloaded › Install.": "Затем Настройки › «Профиль загружен» › «Установить».",
+ "Not done in 2 minutes.": "Не сделано за 2 минуты.",
+ "Check the Shortcut {0}.": "Проверьте быструю команду {0}."
 }

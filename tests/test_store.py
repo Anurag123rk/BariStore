@@ -1598,6 +1598,19 @@ class MobileData(NetCase):
             return app.airplane() and "1 app refreshed."
         task = self.run_task(manual, None)
         self.assertEqual((opened, task["step"]), ([], "1 app refreshed. You can turn off Airplane Mode now."))
+        # A Shortcut that is missing: the wait ends, naming it.
+        a.dismiss_task()
+        self.net["cellular"] = True
+        saved_wait = app_mod.MOBILE_WAIT
+        app_mod.MOBILE_WAIT = 0.05
+        self.addCleanup(lambda: setattr(app_mod, "MOBILE_WAIT", saved_wait))
+
+        def missing(app):
+            app.mobile_command = ("Nope", "")
+            self.assertTrue(app.mobile_data())
+            return app.airplane()
+        task = self.run_task(missing, None)
+        self.assertIn("Turn on Airplane Mode. Not done in 2 minutes. Check the Shortcut Nope.", task["error"])
         # The next task, a command's without it, asks for Wi-Fi again.
         a.dismiss_task()
         seen = []

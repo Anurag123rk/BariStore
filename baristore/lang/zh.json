@@ -933,5 +933,7 @@
  "Pairing could not start: no port is free.": "无法开始配对：没有空闲端口。",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStore 不认识签发该证书的 Apple 证书颁发机构。",
  "Optional, recommended": "可选，推荐",
- "Then Settings › Profile Downloaded › Install.": "然后：设置 › 已下载描述文件 › 安装。"
+ "Then Settings › Profile Downloaded › Install.": "然后：设置 › 已下载描述文件 › 安装。",
+ "Not done in 2 minutes.": "2 分钟内未完成。",
+ "Check the Shortcut {0}.": "请检查快捷指令 {0}。"
 }

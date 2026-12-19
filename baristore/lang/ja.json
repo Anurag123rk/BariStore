@@ -933,5 +933,7 @@
  "Pairing could not start: no port is free.": "ペアリングを開始できませんでした：空いているポートがありません。",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStoreは、この証明書を発行したAppleの認証局を知りません。",
  "Optional, recommended": "任意・おすすめ",
- "Then Settings › Profile Downloaded › Install.": "その後、設定 › プロファイルがダウンロードされました › インストール。"
+ "Then Settings › Profile Downloaded › Install.": "その後、設定 › プロファイルがダウンロードされました › インストール。",
+ "Not done in 2 minutes.": "2分以内に完了しませんでした。",
+ "Check the Shortcut {0}.": "ショートカット {0} を確認してください。"
 }

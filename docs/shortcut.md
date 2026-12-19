@@ -68,12 +68,16 @@ mobile data** does. BariStore turns Airplane Mode on and off by running two Shor
 
 - **BariStore Airplane On**: Set Airplane Mode **On**, Set VPN **Connect** (Clash Mi), Wait 3 seconds, Open App
   **a-Shell mini** (or a-Shell).
-- **BariStore Airplane Off**: Set Airplane Mode **Off**.
+- **BariStore Airplane Off**: Set Airplane Mode **Off**, Open App **a-Shell mini** (a refresh may need Apple
+  again, then Airplane Mode on again).
 
 Then the Shortcut that refreshes:
 
-1. **Set Wi-Fi**: Off. **Set Airplane Mode**: Off. **Set VPN**: Connect, Clash Mi.
+1. **Set Airplane Mode**: Off. **Set VPN**: Connect, Clash Mi.
 2. **Execute Command** (a-Shell): `baristore refresh --mobiledata`, Open the app: **Yes**.
+
+On Wi-Fi it refreshes as Refresh all does; off Wi-Fi on mobile data. Each Airplane Mode wait ends after 2 minutes
+(a Shortcut missing or named otherwise).
 
 a-Shell runs it in front: at the device's step it opens BariStore Airplane On, which brings a-Shell back, and the
 refresh goes on; at the end it opens BariStore Airplane Off. A Shortcut cannot run another one in the middle of

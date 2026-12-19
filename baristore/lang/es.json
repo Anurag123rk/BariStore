@@ -996,5 +996,7 @@
  "Pairing could not start: no port is free.": "No se pudo iniciar el emparejamiento: no hay ningún puerto libre.",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStore no conoce la CA de Apple que emitió el certificado.",
  "Optional, recommended": "Opcional, recomendado",
- "Then Settings › Profile Downloaded › Install.": "Luego Configuración › Perfil descargado › Instalar."
+ "Then Settings › Profile Downloaded › Install.": "Luego Configuración › Perfil descargado › Instalar.",
+ "Not done in 2 minutes.": "No se hizo en 2 minutos.",
+ "Check the Shortcut {0}.": "Revisa el atajo {0}."
 }

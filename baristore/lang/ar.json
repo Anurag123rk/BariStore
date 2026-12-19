@@ -1040,5 +1040,7 @@
  "Pairing could not start: no port is free.": "تعذّر بدء الإقران: لا يوجد منفذ متاح.",
  "BariStore does not know the Apple CA that issued the certificate.": "لا يعرف BariStore مرجع شهادات Apple الذي أصدر الشهادة.",
  "Optional, recommended": "اختياري، ويُوصى به",
- "Then Settings › Profile Downloaded › Install.": "ثم الإعدادات › تم تنزيل الملف الشخصي › تثبيت."
+ "Then Settings › Profile Downloaded › Install.": "ثم الإعدادات › تم تنزيل الملف الشخصي › تثبيت.",
+ "Not done in 2 minutes.": "لم يتم خلال دقيقتين.",
+ "Check the Shortcut {0}.": "تحقق من الاختصار {0}."
 }

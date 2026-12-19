@@ -996,5 +996,7 @@
  "Pairing could not start: no port is free.": "Eşleme başlatılamadı: boş bağlantı noktası yok.",
  "BariStore does not know the Apple CA that issued the certificate.": "BariStore, sertifikayı veren Apple sertifika yetkilisini tanımıyor.",
  "Optional, recommended": "İsteğe bağlı, önerilir",
- "Then Settings › Profile Downloaded › Install.": "Ardından Ayarlar › Profil İndirildi › Yükle."
+ "Then Settings › Profile Downloaded › Install.": "Ardından Ayarlar › Profil İndirildi › Yükle.",
+ "Not done in 2 minutes.": "2 dakika içinde yapılmadı.",
+ "Check the Shortcut {0}.": "{0} kestirmesini kontrol edin."
 }

@@ -33,6 +33,7 @@ WAIT_POLL = 1.0         # seconds between looks at the network in a wait
 VPN_BACK = 15           # seconds the loopback VPN is waited for silently after Airplane Mode changes
 # `baristore refresh --mobiledata`: the Shortcuts BariStore runs to turn Airplane Mode on and off for its waits.
 AIRPLANE_SHORTCUTS = ("BariStore Airplane On", "BariStore Airplane Off")
+MOBILE_WAIT = 120       # seconds such a command waits for Airplane Mode (no page to Cancel on)
 SAFARI_WAIT = 15        # seconds the browser has to ask for a Home Screen profile (home.py); a-Shell is held no longer
 SAFARI_AGAIN = 3        # seconds it is still served once sent (the browser may ask twice), a-Shell held as long
 # A refresh never changes an app's version (issue 56, the owner's S23).
@@ -618,11 +619,19 @@ class App:
         with self.lock:
             t = self._task()
             t["wait"], t["note"] = kind, note
+        # A command's wait (--mobiledata) has no page to Cancel on: it ends, a missing Shortcut named.
+        until = time.monotonic() + MOBILE_WAIT if self.mobile_command is not None else None
         try:
             while True:
                 self.check_cancel()
                 if ready():
                     return False
+                if until is not None and time.monotonic() > until:
+                    name = self.mobile_command[("airplane_on", "airplane_off").index(kind)] \
+                        if kind in ("airplane_on", "airplane_off") else ""
+                    if name:
+                        raise TaskError("%s Not done in 2 minutes. Check the Shortcut %s." % (step, name))
+                    raise TaskError("%s Not done in 2 minutes." % step)
                 if self.checked.wait(WAIT_POLL):
                     self.checked.clear()
                     self.check_cancel()
